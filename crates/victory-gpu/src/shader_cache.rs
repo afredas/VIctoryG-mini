@@ -99,6 +99,14 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // Likewise for the opt-in GPU 64 KiB dirty-page bitmap (`VICTORY_DIRTY_BITMAP=1`).
+        if victory_shader::emit::dirty_bitmap() {
+            tracing::info!(
+                "VICTORY_DIRTY_BITMAP=1: shader buffer writes are tracked in a 64 KiB dirty-page bitmap (u251)"
+            );
+            bytes.extend_from_slice(b"VICTORY_DIRTY_BITMAP=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
@@ -287,6 +295,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    out.push(u8::from(s.dirty_tracked));
     out
 }
 
@@ -355,6 +364,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let dirty_tracked = r.take(1)?[0] != 0;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -365,6 +375,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        dirty_tracked,
     })
 }
 
@@ -399,6 +410,7 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            dirty_tracked: true,
         }
     }
 
