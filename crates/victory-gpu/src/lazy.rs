@@ -220,6 +220,26 @@ impl Slot {
         Write { state: self.state.write().unwrap_or_else(|e| e.into_inner()), _inside: inside }
     }
 
+    /// [`Slot::write`], or `None` if the lock can never be had: the fetching
+    /// thread holds it and is gone (`ExitProcess` ended it, in its wait for
+    /// the card: [`fetch::stuck`]). Then the caller gives up
+    /// ([`fetch::give_up`]) instead of waiting for ever.
+    fn write_unless_stuck(&self) -> Option<Write<'_>> {
+        loop {
+            let inside = Inside::enter();
+            match self.state.try_write() {
+                Ok(state) => return Some(Write { state, _inside: inside }),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Some(Write { state: e.into_inner(), _inside: inside }),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            drop(inside);
+            if fetch::stuck() {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
+
     /// Whether `[at, end)` meets the slot's memory (a free slot's is empty).
     fn meets(&self, at: usize, end: usize) -> bool {
         self.start.load(Ordering::Acquire) < end && at < self.end.load(Ordering::Acquire)
@@ -774,6 +794,11 @@ pub(crate) fn land_range(at: usize, len: usize) {
         if !slot.meets(at, end) || slot.ahead.load(Ordering::Acquire) == 0 {
             continue;
         }
+        // (No lock is waited for that the fetching thread, gone, may hold.)
+        if fetch::stuck() {
+            fetch::give_up(slot);
+            continue;
+        }
         let any = {
             let r = slot.read();
             let s = &*r.state;
@@ -786,7 +811,10 @@ pub(crate) fn land_range(at: usize, len: usize) {
         if let Some(mut gap) = GAP.with_borrow_mut(|gap| gap.take()) {
             gap();
         }
-        let mut w = slot.write();
+        let Some(mut w) = slot.write_unless_stuck() else {
+            fetch::give_up(slot);
+            continue;
+        };
         if w.state.owner == 0 {
             continue;
         }
@@ -817,7 +845,10 @@ pub(crate) fn land_range(at: usize, len: usize) {
 /// after, is then still known for ours, and the access is made again.
 fn let_go(slot: usize, id: u64, gone: (usize, usize)) -> bool {
     let slot_ = &SLOTS_[slot];
-    let mut w = slot_.write();
+    let Some(mut w) = slot_.write_unless_stuck() else {
+        fetch::give_up(slot_);
+        return false;
+    };
     if w.state.owner != id || id == 0 {
         return false;
     }
@@ -830,7 +861,9 @@ fn let_go(slot: usize, id: u64, gone: (usize, usize)) -> bool {
         drop(w);
         fetch::now(slot, id);
         if gone.0 < gone.1 {
-            let _w = slot_.write();
+            let Some(_w) = slot_.write_unless_stuck() else {
+                return false;
+            };
             if _w.state.owner == 0 {
                 slot_.start.store(0, Ordering::Release);
                 slot_.end.store(0, Ordering::Release);
@@ -909,7 +942,10 @@ pub(crate) fn freed(at: usize, len: usize) {
             continue;
         }
         let id = {
-            let w = slot.write();
+            let Some(w) = slot.write_unless_stuck() else {
+                fetch::give_up(slot);
+                continue;
+            };
             if w.state.owner == 0 {
                 // Let go before: its range, kept for faults taken before
                 // that, is gone now.
@@ -969,7 +1005,10 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
         if !slot.meets(at, at + 1) {
             continue;
         }
-        let mut w = slot.write();
+        let Some(mut w) = slot.write_unless_stuck() else {
+            fetch::give_up(slot);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        };
         let s = &mut *w.state;
         let ahead = s.index(at / PAGE).filter(|&i| s.owner != 0 && (s.start..s.end).contains(&at) && s.is_ahead(i));
         let Some(i) = ahead else {

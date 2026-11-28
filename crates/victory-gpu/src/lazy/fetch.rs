@@ -120,7 +120,6 @@ static KIT: Mutex<Option<Kit>> = Mutex::new(None);
 /// Per slot: the copy whose pages are to come down (0: none).
 static WANT: Mutex<[u64; SLOTS]> = Mutex::new([0; SLOTS]);
 static WANTED: Condvar = Condvar::new();
-static DONE: Condvar = Condvar::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 const NOT_FETCHED: usize = super::NOT_FETCHED;
@@ -361,25 +360,71 @@ pub(super) fn now(slot: usize, id: u64) {
         abandon(slot, id);
         return;
     }
-    let mut want = WANT.lock().unwrap_or_else(|e| e.into_inner());
-    want[slot] = id;
-    WANTED.notify_all();
-    while want[slot] == id {
-        let (again, waited) = DONE.wait_timeout(want, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
-        want = again;
-        if waited.timed_out() && want[slot] == id && !worker_alive() {
-            want[slot] = 0;
-            drop(want);
+    // Asked for; never waited for with a lock the fetching thread may hold
+    // (the process may have ended it with that held).
+    loop {
+        if stuck() {
             abandon(slot, id);
             return;
         }
+        match WANT.try_lock() {
+            Ok(mut want) => {
+                want[slot] = id;
+                break;
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                e.into_inner()[slot] = id;
+                break;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_micros(100)),
+        }
     }
+    WANTED.notify_all();
+    while SERVED[slot].load(Ordering::Acquire) != id {
+        if stuck() {
+            abandon(slot, id);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+
+/// Per slot: the copy last served by the fetching thread.
+static SERVED: [std::sync::atomic::AtomicU64; SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; SLOTS];
+
+/// Whether the fetching thread is gone (the process is ending: `ExitProcess`
+/// ends every other thread before it runs anything else), so that any lock
+/// it may have held is held for good: nothing waits for one then.
+pub(super) fn stuck() -> bool {
+    STARTED.load(Ordering::Acquire) && !worker_alive()
+}
+
+/// The fetching thread is gone with the lock of `slot` maybe held: every
+/// page of its memory is made read-write as it is, title memory with older
+/// bytes than the card's, so that what touches it goes on while the
+/// process ends; said without a lock (`OutputDebugStringA`).
+pub(super) fn give_up(slot: &super::Slot) {
+    let (start, end) = (slot.start.load(Ordering::Acquire), slot.end.load(Ordering::Acquire));
+    let (from, to) = (start.next_multiple_of(PAGE), end / PAGE * PAGE);
+    if from < to {
+        super::protect(from, to - from, windows_sys::Win32::System::Memory::PAGE_READWRITE);
+    }
+    // SAFETY: a string with its zero.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::OutputDebugStringA(
+            c"victory: lazy fetch: the fetching thread is gone (the process ends?); title memory left with older bytes
+".as_ptr().cast(),
+        )
+    };
 }
 
 /// [`now`] with no thread to fetch: see there.
 fn abandon(slot: usize, id: u64) {
     let slot_ = &SLOTS_[slot];
-    let mut w: Write<'_> = slot_.write();
+    let Some(mut w) = slot_.write_unless_stuck() else {
+        give_up(slot_);
+        return;
+    };
     if w.state.owner != id {
         return;
     }
@@ -427,8 +472,8 @@ fn worker() {
             if want[slot] == id {
                 want[slot] = 0;
             }
-            DONE.notify_all();
         }
+        SERVED[slot].store(id, Ordering::Release);
         // Told only now, with the asker gone on.
         if let Some((start, len, pages)) = done {
             tracing::info!(
