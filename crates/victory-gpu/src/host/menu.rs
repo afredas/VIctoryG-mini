@@ -159,6 +159,12 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: &[("0", "OFF"), ("1", "ON")], live: true },
     Item { var: "VICTORY_FULLSCREEN", label: "FULLSCREEN (NO BORDER)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MOUSE_CAPTURE", label: "MOUSE CAPTURE", values: UNSET_ON, live: false },
+    // GTA V PC keys, the mouse on the stand-in pad's right stick and triggers (gameinput.rs).
+    Item { var: "VICTORY_KBM_GTA", label: "GTA V KEYS AND MOUSE", values: UNSET_ON, live: false },
+    // The mouse on the stand-in pad's right stick (gameinput.rs): the same
+    // `VICTORY_MOUSE_SENS` a player would set before the start, changeable
+    // at once so the feel can be matched to the title's own slider.
+    Item { var: "VICTORY_MOUSE_SENS", label: "MOUSE LOOK SENSITIVITY", values: &[("", "THE TITLE'S OWN"), ("0.5", "0.5 (SLOW)"), ("1", "1"), ("1.5", "1.5"), ("2", "2"), ("3", "3 (FAST)")], live: true },
     Item { var: "VICTORY_IME_ENGLISH", label: "ENGLISH KEYBOARD", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_CONSOLE", label: "CONSOLE", values: &[("series-x", "SERIES X"), ("series-s", "SERIES S (FASTER)")], live: false },
     Item { var: X_RES, label: "SERIES X PICTURE", values: &[("1440", "2560X1440"), ("1080to1440", "1080P TO 1440P"), ("4k", "3840X2160")], live: false },
@@ -661,6 +667,8 @@ impl Menu {
             "VICTORY_MENU_FRAMEGEN" => crate::streamline::set_framegen(value.parse().unwrap_or(0)),
             "VICTORY_FPS_LINE" => fps_line_on().store(value != "0", Ordering::Relaxed),
             "VICTORY_PANEL" => super::panel::shown().store(value == "1", Ordering::Relaxed),
+            // The look's deflection per pixel, from the next poll on.
+            "VICTORY_MOUSE_SENS" => crate::set_kbm_mouse_sens(value.parse().unwrap_or(1.0)),
             _ => {}
         }
     }
