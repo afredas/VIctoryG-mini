@@ -21,6 +21,10 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 
+# Embeds the logo (assets/logo.ico) in victory.exe, see build.rs.
+[build-dependencies]
+winresource = "0.1"
+
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
