@@ -164,6 +164,10 @@ pub(crate) struct HostHeap {
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
     away: Mutex<std::collections::HashMap<u32, (u64, u64)>>,
+    /// Whether `away` may hold a slot, so [`HostHeap::texture_slot_here`]
+    /// skips its lock in the usual case of none. Set and cleared under the
+    /// lock. Based on trustno1-coder/VIctory-NVIDIA#1242 by @qlfu.
+    away_nonempty: std::sync::atomic::AtomicBool,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -2429,6 +2433,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
+            away_nonempty: std::sync::atomic::AtomicBool::new(false),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
@@ -3151,10 +3156,14 @@ impl HostHeap {
                 Some(&(was, since)) if was == key && now.saturating_sub(since) < wait => return false,
                 Some(&(was, _)) if was == key => {
                     away.remove(&index);
+                    if away.is_empty() {
+                        self.away_nonempty.store(false, std::sync::atomic::Ordering::Release);
+                    }
                 }
                 _ if wait == 0 => {}
                 _ => {
                     away.insert(index, (key, now));
+                    self.away_nonempty.store(true, std::sync::atomic::Ordering::Release);
                     return false;
                 }
             }
@@ -3551,9 +3560,15 @@ impl HostHeap {
     /// The memory of the texture title slot `index` views is there (again):
     /// see [`HostHeap::texture_slot_gone`].
     pub(crate) fn texture_slot_here(&self, index: u32) {
+        if !self.away_nonempty.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let mut away = self.away.lock().unwrap_or_else(|e| e.into_inner());
         if !away.is_empty() {
             away.remove(&index);
+            if away.is_empty() {
+                self.away_nonempty.store(false, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
