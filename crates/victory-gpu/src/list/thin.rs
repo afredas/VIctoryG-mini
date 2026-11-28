@@ -144,7 +144,11 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            held(&READY).push_back(recording.clone());
+            {
+                let mut ready = held(&READY);
+                ready.push_back(recording.clone());
+                crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
+            }
             WORK.notify_one();
         }
     }
@@ -243,7 +247,9 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            let span = crate::timeline::span("translate list chunk");
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            span.end();
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
             let mut inner = held(&self.inner);
@@ -251,6 +257,7 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                crate::timeline::point("recording closed", std::ptr::from_ref(self) as u64);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
@@ -315,6 +322,7 @@ fn start() {
                         }
                     }
                 };
+                crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
                 }
