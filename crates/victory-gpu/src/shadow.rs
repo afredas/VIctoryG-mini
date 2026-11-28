@@ -4691,7 +4691,8 @@ impl Shadow {
             let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
             let update_longest = to - from >= prev1_len;
             let seq = self.ranged_seq.load(Ordering::Relaxed);
-            self.ranged_seq.store(seq + 1, Ordering::Release);
+            self.ranged_seq.store(seq + 1, Ordering::Relaxed);
+            std::sync::atomic::fence(Ordering::Release);
             self.ranged[0].0.store(from, Ordering::Relaxed);
             self.ranged[0].1.store(to, Ordering::Relaxed);
             self.ranged[0].2.store(now, Ordering::Relaxed);
