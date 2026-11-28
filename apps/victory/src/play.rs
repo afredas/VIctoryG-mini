@@ -263,14 +263,44 @@ fn has_fsr(dir: &Path) -> bool {
     FSR_FILES.iter().all(|f| dir.join(f).is_file())
 }
 
+/// AMD's PC upscaler (FSR 4, or 3.1 where AMD's SDK has no FSR 4 for the card), which takes
+/// DLSS's place on cards without DLSS.
+const FSR_UPSCALER: &str = "amd_fidelityfx_upscaler_dx12.dll";
+
+/// The folder with AMD's upscaler, looked for where [`fidelityfx_dir`] looks.
+fn fsr_upscaler_dir(here: &Path) -> Option<PathBuf> {
+    let candidates = fidelityfx_candidates(here);
+    // (With the frame generation files beside it first, as `fidelityfx_dir` picks.)
+    candidates
+        .iter()
+        .find(|d| d.join(FSR_UPSCALER).is_file() && has_fsr(d))
+        .or_else(|| candidates.iter().find(|d| d.join(FSR_UPSCALER).is_file()))
+        .cloned()
+}
+
+/// Whether the card is NVIDIA's (DLSS and Streamline are of use only there).
+fn nvidia_card() -> bool {
+    victory_hle::streamline::adapter_name().is_none_or(|name| name.to_ascii_uppercase().contains("NVIDIA"))
+}
+
 /// The folder with AMD's FSR 3 files: the one `VICTORY_FIDELITYFX_DIR` names,
 /// where `get-fsr` puts them, or beside this program (a `fidelityfx` folder,
 /// a repository's `amd-sdk`, or the files themselves).
+/// A folder that also holds AMD's upscaler comes first: frame generation and the upscaling are
+/// then loaded from one folder (an older `get-fsr` folder with the two frame generation files
+/// only hid a `fidelityfx` folder with all three, and FSR upscaling stayed off).
 fn fidelityfx_dir(here: &Path) -> Option<PathBuf> {
+    let candidates = fidelityfx_candidates(here);
+    candidates.iter().find(|d| has_fsr(d) && d.join(FSR_UPSCALER).is_file()).or_else(|| candidates.iter().find(|d| has_fsr(d))).cloned()
+}
+
+/// Where AMD's files are looked for, in order: `VICTORY_FIDELITYFX_DIR`, where `get-fsr` puts
+/// them, beside this program.
+fn fidelityfx_candidates(here: &Path) -> Vec<PathBuf> {
     let named = std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
     let ours = amd_home().ok();
     let beside = [here.join("fidelityfx"), here.join("amd-sdk").join("FidelityFX").join("bin"), here.to_path_buf()];
-    named.into_iter().chain(ours).chain(beside).find(|d| has_fsr(d))
+    named.into_iter().chain(ours).chain(beside).collect()
 }
 
 /// The lines `NAME=value` of the menu's file.
@@ -287,7 +317,19 @@ fn parse_menu(text: &str) -> Vec<(String, String)> {
 /// The settings of a start and whether it is the Series S profile: the
 /// options, what the menu saved over them (`menu`), `--set` over both.
 /// `streamline`: the folder with NVIDIA's files, if there is one.
+#[cfg(test)]
 fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (BTreeMap<String, String>, bool) {
+    settings_with(o, menu, streamline, None)
+}
+
+/// [`settings`], with `fsr_upscaler`: the folder of AMD's PC upscaler, which takes DLSS's place
+/// at the DLSS mode chosen where DLSS cannot run (no NVIDIA files, or not an NVIDIA card).
+fn settings_with(
+    o: &Play,
+    menu: &[(String, String)],
+    streamline: Option<&Path>,
+    fsr_upscaler: Option<&Path>,
+) -> (BTreeMap<String, String>, bool) {
     let saved = |k: &str| menu.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     let series_s = saved("VICTORY_MENU_CONSOLE").map_or(o.series_s, |c| c == "series-s");
     let res = saved("VICTORY_MENU_RES").filter(|r| RESOLUTIONS.contains(r)).unwrap_or(&o.res);
@@ -349,6 +391,20 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
             // budget; ready but off, a little less is held back.
             set("VICTORY_TEXTURE_ROOM_PERCENT", if framegen { "80" } else { "86" });
         }
+        // Where the card turns out to have no DLSS, AMD's upscaler takes its place.
+        if let Some(dir) = fsr_upscaler {
+            set("VICTORY_FSR_UPSCALE", "auto");
+            set("VICTORY_FIDELITYFX_DIR", &dir.to_string_lossy());
+        }
+    } else if dlss != "off"
+        && let Some(dir) = fsr_upscaler
+    {
+        // No DLSS here: AMD's PC upscaler (FSR 4 on cards AMD's SDK offers it for, else FSR 3.1)
+        // in its place, the scene at the same mode's size.
+        dlss_on = true;
+        set("VICTORY_FSR_UPSCALE", "1");
+        set("VICTORY_DLSS_MODE", dlss);
+        set("VICTORY_FIDELITYFX_DIR", &dir.to_string_lossy());
     }
     // AMD FSR 3 frame generation, made ready as DLSS frame generation is: auto, the layer uses
     // it only where DLSS frame generation does not run; fsr, DLSS frame generation is not asked.
@@ -852,11 +908,14 @@ pub(crate) fn prepare(o: &Play) -> Result<Ready> {
     let menu_file = home.join("victory-settings.txt");
     let menu = parse_menu(&std::fs::read_to_string(&menu_file).unwrap_or_default());
     let picked = menu.iter().rev().find(|(k, _)| k == "VICTORY_MENU_DLSS").map(|(_, v)| v.as_str());
-    if picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
+    // (DLSS and its files are of use on NVIDIA cards only: elsewhere AMD's FSR takes its place.)
+    let nvidia = nvidia_card();
+    if nvidia && picked.unwrap_or(o.dlss.as_str()) != "off" && streamline_dir(&here).is_none() {
         offer_dlss(picked.is_some_and(|d| DLSS_MODES.contains(&d)));
     }
-    let streamline = streamline_dir(&here);
-    let (mut s, series_s) = settings(o, &menu, streamline.as_deref());
+    let streamline = streamline_dir(&here).filter(|_| nvidia);
+    let upscaler = fsr_upscaler_dir(&here);
+    let (mut s, series_s) = settings_with(o, &menu, streamline.as_deref(), upscaler.as_deref());
     // FSR 3 made ready: AMD's files, asked for only where they would be used (FSR 3 chosen,
     // or a card without DLSS Frame Generation).
     if s.contains_key("VICTORY_FSR_FRAMEGEN") {
