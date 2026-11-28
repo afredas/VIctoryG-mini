@@ -2,7 +2,8 @@
 
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer to get there.
+> bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
+> look for `logs` there. `victory.exe config` shows the active `data_dir` for crash logs.
 >
 > 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
 >    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
@@ -71,6 +72,11 @@
   window. Settings, saves, caches, logs and the downloads all go there
   instead of `%LOCALAPPDATA%\victory`. To keep what you have, move that
   folder's contents there first.
+  Run `victory.exe config` to check the active cache and save directories.
+- `VICTORY_CACHE_DIR` and `VICTORY_DATA_DIR` each override the corresponding
+  `[paths]` entry in `victory.toml`. Those entries take precedence over the
+  `cache` and `data` defaults under `VICTORY_HOME`. The Pareto launcher uses
+  `cache-pareto` unless `VICTORY_CACHE_DIR` is set.
 - You need Windows 10 or 11, 32 GB of RAM or more, an SSD and an NVIDIA
   GeForce RTX card with a recent driver. This repository and its releases
   contain no game files.
@@ -338,10 +344,11 @@ fork has always had; its options:
 | `-Build diag` | the diagnostics build (slower; captures, timelines, recording time in the F3 panel) |
 | `-More @{VICTORY_X='1'}` | add or override any switch |
 
-What the F1 menu saved (`victory-settings.txt`) goes over these at every start;
-delete that file to go back to them. Full screen: start the game, then run
-`.\scripts\fullscreen.ps1` in another window. Logs go to
-`%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`.
+The script reads F1 settings from `victory-settings.txt` in `VICTORY_HOME`
+when set, or in the repository folder by default. Rename that file to restore
+the script defaults. To switch to full screen, start the game and run
+`.\scripts\fullscreen.ps1` in another window. The launcher prints its
+log path at startup. Run `victory.exe config` to see the active save directory.
 
 If the menu works but loading a scene closes the game, see the
 [Windows memory troubleshooting guide](docs/windows-memory.md). It shows how
