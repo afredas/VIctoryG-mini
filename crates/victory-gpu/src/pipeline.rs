@@ -459,6 +459,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// A frame reached our window (`VICTORY_HELD_FRAME_MS`).
+#[cfg(windows)]
+pub(crate) fn presented() {
+    make::presented();
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
