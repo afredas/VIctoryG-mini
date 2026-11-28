@@ -472,6 +472,53 @@ pub(crate) fn take_left_out() -> u64 {
     make::take_left_out()
 }
 
+/// Whether `VICTORY_DROP_NOTES=1` asks for the reasons of the draws and
+/// dispatches dropped without a host pipeline. It moves counters and adds a
+/// line a frame; it changes no translation, so it is no part of the shader
+/// cache's keys (`shader_cache`).
+#[cfg(windows)]
+pub(crate) fn drop_notes() -> bool {
+    static NOTES: OnceLock<bool> = OnceLock::new();
+    *NOTES.get_or_init(|| std::env::var_os("VICTORY_DROP_NOTES").is_some_and(|v| v == "1"))
+}
+
+/// Draws and dispatches dropped since the last [`take_drop_reasons`], by
+/// reason (`VICTORY_DROP_NOTES=1`).
+#[cfg(windows)]
+static REASONS: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
+
+/// Counts a draw or dispatch dropped for `why`; the asker checks
+/// [`drop_notes`] first (the reasons are named without a hash: the refusal
+/// and the untranslated shader are in the log).
+#[cfg(windows)]
+pub(crate) fn note_drop_reason(why: &'static str) {
+    let mut reasons = REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    *reasons.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
+}
+
+/// The drop reasons counted since the last call, most first
+/// (`VICTORY_DROP_NOTES=1`).
+#[cfg(windows)]
+pub(crate) fn take_drop_reasons() -> Vec<(&'static str, u64)> {
+    let reasons = REASONS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut reasons: Vec<(&'static str, u64)> = reasons.into_iter().flatten().collect();
+    // Ties in order, so a HashMap's order cannot change which reasons a
+    // frame's line names.
+    reasons.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    reasons
+}
+
+/// Why a draw or dispatch of `this` cannot run for want of a host pipeline,
+/// without starting or waiting for one (`VICTORY_DROP_NOTES=1`); `None` if
+/// its host pipeline is there, so the drop was for another reason.
+#[cfg(windows)]
+pub(crate) fn host_drop_reason(this: This) -> Option<&'static str> {
+    if this.is_null() {
+        return Some("no pipeline set");
+    }
+    make::drop_reason(&pipeline(this).host)
+}
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -917,5 +964,24 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+
+    /// The drop notes count by reason and come back most first, emptied by
+    /// the taking (the askers gate them on VICTORY_DROP_NOTES, which a test
+    /// has no say in).
+    #[cfg(windows)]
+    #[test]
+    fn drop_reasons_are_counted_most_first_and_taken() {
+        note_drop_reason("the host pipeline is still being made");
+        note_drop_reason("the host refused the pipeline");
+        note_drop_reason("the host pipeline is still being made");
+        assert_eq!(
+            take_drop_reasons(),
+            vec![
+                ("the host pipeline is still being made", 2),
+                ("the host refused the pipeline", 1)
+            ]
+        );
+        assert!(take_drop_reasons().is_empty());
     }
 }

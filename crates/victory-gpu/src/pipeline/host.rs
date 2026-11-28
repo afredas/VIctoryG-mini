@@ -408,7 +408,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
         seen.push(reason);
         tracing::warn!(?shaders, "no host pipeline: {reason} (logged once)");
     }
+    // For the dropped-draw notes (`VICTORY_DROP_NOTES`): `make` takes it
+    // when the build comes back without a pipeline.
+    REFUSED.set(Some(reason));
     None
+}
+
+// Why [`HostPipeline::new`] last refused a pipeline on this thread, and
+// [`refuse`] and the driver's refusals named it. Cleared at the start of
+// every build, so a refusal without a reason of its own stays unnamed.
+thread_local! {
+    static REFUSED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Takes the last refusal's reason on this thread.
+pub(super) fn take_refused() -> Option<&'static str> {
+    REFUSED.take()
 }
 
 impl HostPipeline {
@@ -418,6 +433,7 @@ impl HostPipeline {
         // For the report when the host device is removed: what this thread
         // has in the library from here on.
         super::library::label(format!("{shaders:?}"));
+        REFUSED.set(None);
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -597,6 +613,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature refused");
+                REFUSED.set(Some("the host refused the root signature"));
                 return None;
             }
         };
@@ -632,6 +649,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
+                    REFUSED.set(Some("the host refused the compute pipeline"));
                     return None;
                 }
             };
@@ -685,6 +703,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
+                    REFUSED.set(Some("the host refused the mesh pipeline"));
                     return None;
                 }
             };
@@ -791,6 +810,7 @@ impl HostPipeline {
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
+                REFUSED.set(Some("the host refused the graphics pipeline"));
                 return None;
             }
         };
