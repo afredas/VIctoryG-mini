@@ -996,7 +996,7 @@ impl Tells<'_> {
     /// Few slots' work (some microseconds each), so that a pass that takes
     /// the slots due meanwhile on another thread finds few of these told
     /// late.
-    const BATCH: usize = 16;
+    const BATCH: usize = 64;
 
     fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
         use crate::descriptor::host::Told;
