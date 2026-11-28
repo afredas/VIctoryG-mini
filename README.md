@@ -213,12 +213,14 @@ speed, in the picture and in simply being able to play it:
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
-- **Open water without dark blocks.** Two of the title's water light programs
-  run on 32-lane cards only in a form that left whole tiles of the sea dark
-  (around boats, along shores, under bridges) and cost about 15 ms of the
-  card a frame. They are left out there: no blocks and 30 fps instead of 25
-  on the first boat ride (RTX 5070), with water that is darker and bluer.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) runs them again.
+- **Experimental water lighting.** Earlier lowering left dark tiles around
+  boats and shorelines on Wave32 GPUs. The default setting, WATER LIGHT set
+  to ON in the menu, and `VICTORY_WATER_LIGHT=1` all enable the two surface
+  lighting shaders with paired Wave64 lowering on Wave32. Setting WATER
+  LIGHT to OFF (`VICTORY_WATER_LIGHT=0`) skips those passes on Wave32. The
+  identified tile generator reserves one list slot per lane.
+  For comparisons, `VICTORY_WATER_TILE_SLOTS=0` disables the allocator
+  rewrite and `VICTORY_WATER_WAVE_PAIRS=0` disables consumer pairing.
 - **One command to play**: the launcher builds the layer the first time and
   applies what the menu saved.
 - **`Get-NVIDIA-DLSS.cmd`**: the eight NVIDIA files that are loaded, about
