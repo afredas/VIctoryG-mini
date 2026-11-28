@@ -2977,6 +2977,37 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
+/// Test only (`VICTORY_LAND_NEVER_LEN`, a copy's length in hex): whether a
+/// piece of a copy of that length is not brought back from the card at all,
+/// to measure what its landing costs. Unsafe if the CPU reads that memory;
+/// the bytes left out are counted for the log.
+fn land_never(shadow: &crate::shadow::Shadow, lo: usize, hi: usize) -> bool {
+    crate::probe::saw(shadow.span().0, shadow.span().1);
+    static LEN: OnceLock<Option<u64>> = OnceLock::new();
+    let len = *LEN.get_or_init(|| {
+        std::env::var("VICTORY_LAND_NEVER_LEN")
+            .ok()
+            .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+    });
+    // (The copy may be the view's length or rounded up to 64 KiB.)
+    if len.is_none_or(|len| !(len..=(len + 0xffff) & !0xffff).contains(&shadow.span().1)) {
+        return false;
+    }
+    static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let left = LEFT.fetch_add(hi.saturating_sub(lo) as u64, Ordering::Relaxed);
+    let now = now_ms();
+    if now >= TOLD.load(Ordering::Relaxed) + 5_000 {
+        TOLD.store(now, Ordering::Relaxed);
+        tracing::info!(
+            "VICTORY_LAND_NEVER_LEN: {} MB of a copy {:#x} long left on the card since the start (test only)",
+            left >> 20,
+            shadow.span().1
+        );
+    }
+    true
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -5125,6 +5156,8 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
+        // The card has run these flights, and so the sends they ran behind.
+        crate::shadow::card_ran(plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0));
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5143,6 +5176,8 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            let mut claimed: Vec<(usize, usize)> = Vec::new();
+            let mut claimed_by: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::ops::Range<usize>)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
@@ -5168,7 +5203,22 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
-                        if lo < hi && !seen.contains(&(copy, lo, hi)) {
+                        if land_never(&r.shadow, lo, hi) {
+                            continue;
+                        }
+                        let piece = (copy, lo, hi);
+                        if lo >= hi || seen.contains(&piece) {
+                            continue;
+                        }
+                        // With `crate::lazy::fetch`: what the card is left to
+                        // hold alone is not fetched.
+                        let before = claimed.len();
+                        let parts = r.shadow.claim_card_only(lo, hi, &mut claimed);
+                        if claimed.len() > before {
+                            claimed_by.push((r.shadow.clone(), before..claimed.len()));
+                            seen.insert(piece);
+                        }
+                        for (lo, hi) in parts {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -5180,13 +5230,23 @@ impl Host {
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
-                            seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
+                            seen.insert(piece);
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
+            }
+            if !claimed_by.is_empty() {
+                // Told as written to what else reads that memory, and the
+                // lazy copies as up to date with it (as a lazy landing).
+                let mut notes = land::Notes::default();
+                for (shadow, range) in &claimed_by {
+                    notes.ahead(&claimed[range.clone()], std::sync::Arc::as_ptr(shadow));
+                }
+                notes.flush();
+                crate::lazy::tell();
             }
         }
         if land::on() {
@@ -5363,6 +5423,8 @@ impl Host {
         }
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
+        // (And the card has run them: the fetch behind them was waited for.)
+        crate::shadow::card_ran(after);
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -5545,6 +5607,9 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                if land_never(&r.shadow, lo, hi) {
+                    continue;
+                }
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
@@ -6456,7 +6521,10 @@ impl Host {
         // be merged is older than the sends to card copies so far, and
         // their notes can go.
         if relay() {
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            let sent = *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            crate::shadow::relay_fetched(sent);
+            // (Run, too: the submission was waited for.)
+            crate::shadow::card_ran(sent);
         }
         batch.give_back();
         working(was_working);
@@ -9370,6 +9438,10 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // Pages a lazy copy holds ahead of title memory (`crate::lazy`) would
+    // fault into its handler, but a read that fails elsewhere is looked at
+    // again by asking Windows, which takes them for pages not there.
+    crate::lazy::land_range(src as usize, len);
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
@@ -9444,6 +9516,8 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     crate::watch::materialize(dst as usize, len);
+    // (The kernel's write would fail on a page ahead: `crate::lazy`.)
+    crate::lazy::land_range(dst as usize, len);
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {
