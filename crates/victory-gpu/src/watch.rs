@@ -1866,14 +1866,6 @@ pub(crate) fn landing(at: usize, len: usize) {
     writing(at, len);
 }
 
-/// What shaders wrote at title memory `[at, at + len)` stays in a lazy
-/// copy for now (`crate::lazy`): noted as landed all the same
-/// ([`landed_lately`]).
-pub(crate) fn landed_ahead(at: usize, len: usize) {
-    let frame = crate::frame::current();
-    (at / KERNEL_PAGE..=(at + len.max(1) - 1) / KERNEL_PAGE).for_each(|page| LANDED.note(page, frame));
-}
-
 
 /// What shaders wrote went into title memory through another view of the
 /// same pages (`crate::inplace::beside`): `pages` (of 4 KiB, by number)

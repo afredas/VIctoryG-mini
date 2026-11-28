@@ -5001,7 +5001,7 @@ impl Shadow {
                 // the CPU's side alone; the rest lands below, with the
                 // lazy copy's lock let go again.
                 // SAFETY: as below.
-                parts = unsafe { lazy.land(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts) };
+                parts = unsafe { lazy.land(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, notes) };
             }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
@@ -5311,7 +5311,7 @@ mod lazy_tests {
         // SAFETY: plain allocations of our own.
         let (block, data) = unsafe {
             (
-                mem::VirtualAlloc(std::ptr::null(), LEN + 2 * PIECE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize,
+                mem::VirtualAlloc(std::ptr::null(), LEN + 2 * PIECE, mem::MEM_RESERVE | mem::MEM_COMMIT | 0x20_0000, mem::PAGE_READWRITE) as usize,
                 mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize,
             )
         };
@@ -5529,6 +5529,31 @@ mod lazy_tests {
         // (Kept: its pages were noted as landed, which another test's memory
         // at the same addresses would be taken for, `watch::landed_lately`.)
         let _ = block;
+    }
+
+    /// What a lazy landing leaves behind is told as written to what else
+    /// reads the memory by the write journal (textures, descriptors: here a
+    /// tracker), though nothing wrote the memory; reading it then gets the
+    /// card's bytes.
+    #[test]
+    fn what_is_left_behind_is_told_as_written() {
+        let (shadow, block) = lazy_copy(9);
+        let title = shadow.start as usize;
+        let tracker = crate::watch::track(title, LEN, false).expect("write-watched memory");
+        // What the copy was made of, taken.
+        tracker.take(title, title + LEN);
+        assert_eq!(tracker.take(title, title + LEN), vec![]);
+        let mut now = held(&shadow).to_vec();
+        now[..3 * PIECE].iter_mut().step_by(64).for_each(|b| *b ^= 0x81);
+        land(&shadow, &now, 0..3);
+        assert_eq!(ahead(&shadow), 3 * PIECE, "left behind");
+        let told = tracker.take(title, title + LEN);
+        assert!(told.iter().any(|&(a, b)| a <= title && title + 3 * PIECE <= b), "told {told:x?}");
+        let mut got = vec![0u8; 3 * PIECE];
+        crate::host::copy_mapped(got.as_mut_ptr(), title as *const u8, got.len(), false);
+        assert_eq!(got, now[..3 * PIECE]);
+        assert_eq!(ahead(&shadow), 0, "landed for the reader");
+        crate::lazy::freed(block, 0);
     }
 
     /// Memory freed under a lazy copy keeps no page of ours inaccessible,

@@ -472,10 +472,23 @@ impl Lander {
     /// and are ahead (see the file); the rest of `parts` is returned, to be
     /// landed as before (by the caller, after this has let go of the lock).
     ///
+    /// The pages left behind go into `notes` as written, as a landing
+    /// beside the guards does ([`crate::land::Notes::ahead`]): whatever else
+    /// reads that memory by what the journal says was written (textures,
+    /// descriptors, other trackers; the write watch cannot say it, as
+    /// nothing wrote the memory) takes it again, and faults it in.
+    ///
     /// # Safety
     /// [`crate::land::piece`]'s, and `held` is this copy's CPU side at
     /// `title`.
-    pub(crate) unsafe fn land(&self, title: usize, now: *const u8, held: *mut u8, parts: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    pub(crate) unsafe fn land(
+        &self,
+        title: usize,
+        now: *const u8,
+        held: *mut u8,
+        parts: &[(usize, usize)],
+        notes: &mut crate::land::Notes,
+    ) -> Vec<(usize, usize)> {
         let Some(end) = parts.last().map(|p| p.1).filter(|&e| e > 0) else {
             return Vec::new();
         };
@@ -516,8 +529,11 @@ impl Lander {
             // that a fault on it meanwhile waits for this lock.
             for (k0, k1) in runs_of(kinds, Kind::New) {
                 (k0..k1).for_each(|k| s.set(first + k - s.first));
+                // (Counted with the bits: a kernel call asks the count first.)
+                slot.ahead.fetch_add(k1 - k0, Ordering::Release);
                 if !protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_READONLY) {
                     (k0..k1).for_each(|k| s.clear(first + k - s.first));
+                    slot.ahead.fetch_sub(k1 - k0, Ordering::Release);
                     kinds[k0..k1].fill(Kind::Normal);
                 }
             }
@@ -544,6 +560,7 @@ impl Lander {
             for (k0, k1) in runs_of(kinds, Kind::Dropped) {
                 protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_READWRITE);
                 (k0..k1).for_each(|k| s.clear(first + k - s.first));
+                slot.ahead.fetch_sub(k1 - k0, Ordering::Release);
                 kinds[k0..k1].fill(Kind::Normal);
             }
             for (k, &kind) in kinds.iter().enumerate() {
@@ -552,7 +569,6 @@ impl Lander {
                     Kind::New => {
                         // SAFETY: inside the piece; the caller's.
                         unsafe { std::ptr::copy_nonoverlapping(now.add(a), held.add(a), PAGE) };
-                        slot.ahead.fetch_add(1, Ordering::Relaxed);
                         left += PAGE as u64;
                     }
                     Kind::Ahead => {
@@ -575,10 +591,10 @@ impl Lander {
         if out.is_empty() {
             return parts.to_vec();
         }
-        // Landed as far as anything asks (`crate::watch::landed_lately`).
-        for &(a, b) in &out {
-            crate::watch::landed_ahead(title + a, b - a);
-        }
+        // Written, as far as anything asks (noted when the job's notes are
+        // flushed, after the pages are inaccessible).
+        let spans: Vec<(usize, usize)> = out.iter().map(|&(a, b)| (title + a, b - a)).collect();
+        notes.ahead(&spans);
         without(parts, &out)
     }
 }
@@ -587,7 +603,7 @@ impl Lander {
 /// are not ahead, in order; `None` if none of it is.
 pub(crate) fn not_ahead(slot: usize, id: u64, from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
     let slot = &SLOTS_[slot];
-    if from >= to || slot.ahead.load(Ordering::Relaxed) == 0 {
+    if from >= to || slot.ahead.load(Ordering::Acquire) == 0 {
         return None;
     }
     let r = slot.read();
@@ -618,7 +634,17 @@ pub(crate) fn not_ahead(slot: usize, id: u64, from: usize, to: usize) -> Option<
 }
 
 /// Lands the pages ahead among bits `range`: made read-write, title memory
-/// takes the copy's bytes. The caller holds the lock alone. Returns pages.
+/// takes the copy's bytes (`put`; else the memory is going, and they are
+/// only made read-write again). The caller holds the lock alone. Returns
+/// pages.
+///
+/// One page at a time, each copied in right after it is made writable: a
+/// write of another thread to the page in between does not fault, and the
+/// copy would put the older bytes over it. Private memory has no second
+/// view to write through while the page stays inaccessible, and the kernel
+/// refuses to write it so, so that window remains: one 4 KiB copy long (well
+/// under a microsecond), for a page no thread has seen since it went ahead
+/// (any touch of it faulted, and waits for this lock).
 fn land_ahead(slot: &Slot, s: &State, range: std::ops::Range<usize>, put: bool) -> u64 {
     let (mut i, mut n) = (range.start, 0);
     while i < range.end {
@@ -626,8 +652,9 @@ fn land_ahead(slot: &Slot, s: &State, range: std::ops::Range<usize>, put: bool) 
             i += 1;
             continue;
         }
-        let mut j = i;
-        while j < range.end && s.is_ahead(j) {
+        // (Not landed: no copy to race with, so a run at once.)
+        let mut j = i + 1;
+        while !put && j < range.end && s.is_ahead(j) {
             j += 1;
         }
         let (at, len) = ((s.first + i) * PAGE, (j - i) * PAGE);
@@ -639,7 +666,7 @@ fn land_ahead(slot: &Slot, s: &State, range: std::ops::Range<usize>, put: bool) 
             unsafe { crate::safecopy::copy(at as *mut u8, (s.data + at - s.start) as *const u8, len) };
         }
         (i..j).for_each(|k| s.clear(k));
-        slot.ahead.fetch_sub(j - i, Ordering::Relaxed);
+        slot.ahead.fetch_sub(j - i, Ordering::Release);
         n += (j - i) as u64;
         i = j;
     }
@@ -675,7 +702,7 @@ pub(crate) fn land_range(at: usize, len: usize) {
     }
     let end = at.saturating_add(len);
     for slot in &SLOTS_ {
-        if !slot.meets(at, end) || slot.ahead.load(Ordering::Relaxed) == 0 {
+        if !slot.meets(at, end) || slot.ahead.load(Ordering::Acquire) == 0 {
             continue;
         }
         let any = {

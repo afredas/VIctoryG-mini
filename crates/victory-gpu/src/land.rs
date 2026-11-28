@@ -519,6 +519,24 @@ fn taken() -> bool {
 static TAKEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Notes {
+    /// What shaders wrote at title memory `spans` (address, bytes; whole
+    /// 4 KiB pages) stays in a lazy copy for now (`crate::lazy`): noted at
+    /// the flush as written, as what is put in beside the guards is, so
+    /// that everything else that reads the memory by the journal (textures,
+    /// descriptors, other copies' trackers) takes it again, and faults it in.
+    /// No copy is noted as up to date with it: the lazy one skips it anyway.
+    pub(crate) fn ahead(&mut self, spans: &[(usize, usize)]) {
+        for &(at, len) in spans {
+            for page in at / PAGE..(at + len).div_ceil(PAGE) {
+                if self.pages.last() != Some(&page) {
+                    self.pages.push(page);
+                }
+            }
+            self.spans.push((at, len));
+            self.landed.push((at / BLOCK, std::ptr::null()));
+        }
+    }
+
     /// At the end of a job: what it wrote beside the guards is noted.
     pub(crate) fn flush(&mut self) {
         if self.pages.is_empty() {
