@@ -1783,6 +1783,9 @@ impl State {
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            if self.pipeline == 0 {
+                once!("a draw with no pipeline set is dropped");
+            }
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -1827,6 +1830,10 @@ impl State {
         if indexed {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                once!(
+                    address = format_args!("{:#x}", v.address),
+                    "an indexed draw whose index buffer has no host copy is dropped"
+                );
                 return false;
             };
             shadow.refresh(list, v.address, u64::from(v.size));
@@ -2265,6 +2272,7 @@ impl State {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
                 }) else {
+                    once!("a root UAV found no free dynamic view slot: the draw is dropped");
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -2339,6 +2347,7 @@ impl State {
                     crate::host::settle_for_fence();
                     host.dynamic(1)
                 }) else {
+                    once!("a root SRV found no free dynamic view slot: the draw is dropped");
                     return false;
                 };
                 self.dynamic.push((key.0, host.id(), index, 1));
@@ -3761,6 +3770,8 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_drop(self.pipeline as This);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
