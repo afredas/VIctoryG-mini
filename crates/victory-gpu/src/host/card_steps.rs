@@ -948,17 +948,29 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
+        if ops.len() < 256 {
+            crate::descriptor::constant_slots_batch(
+                &own.between,
+                gpu,
+                ops.iter().filter_map(|op| match op.to {
+                    To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                    _ => None,
+                }),
+            );
+        } else {
+            let mut parts: [Vec<(usize, u32, u64, u32)>; 8] = Default::default();
             for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
+                if let To::Slot(heap, index) = op.to {
+                    let part = index as usize / 4 % parts.len();
+                    parts[part].push((heap, index, gpu + op.at, op.len as u32));
                 }
             }
-        });
+            crate::land::each_under(parts.len(), &|part| {
+                if !parts[part].is_empty() {
+                    crate::descriptor::constant_slots_batch(&own.between, gpu, parts[part].iter().copied());
+                }
+            });
+        }
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
