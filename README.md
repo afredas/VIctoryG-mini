@@ -210,11 +210,12 @@ speed, in the picture and in simply being able to play it:
 - **The F3 stats panel**, in every build: frame rate and frame time, frames
   shown with frame generation, draws, how busy the GPU and the submitting
   thread are, copies, RAM and VRAM. The menu switches it too.
-- **Experimental water lighting.** The surface lighting passes are opt-in on
-  Wave32 GPUs. Earlier lowering left dark tiles around boats and shorelines.
-  WATER LIGHT in the menu (`VICTORY_WATER_LIGHT=1`) enables the passes. On a
-  Wave32 GPU, the identified tile generator reserves one list slot per lane,
-  and the two surface lighting shaders translate in paired Wave64 form.
+- **Experimental water lighting.** Earlier lowering left dark tiles around
+  boats and shorelines on Wave32 GPUs. The default setting, WATER LIGHT set
+  to ON in the menu, and `VICTORY_WATER_LIGHT=1` all enable the two surface
+  lighting shaders with paired Wave64 lowering on Wave32. Setting WATER
+  LIGHT to OFF (`VICTORY_WATER_LIGHT=0`) skips those passes on Wave32. The
+  identified tile generator reserves one list slot per lane.
   For comparisons, `VICTORY_WATER_TILE_SLOTS=0` disables the allocator
   rewrite and `VICTORY_WATER_WAVE_PAIRS=0` disables consumer pairing.
 - **One command to play**: the launcher builds the layer the first time and

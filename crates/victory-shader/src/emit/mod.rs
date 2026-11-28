@@ -572,11 +572,39 @@ fn paired_water_selection_matches_only_enabled_wave32_consumers() {
     assert_eq!(water_pair_name([0; 16], 32, true, true), None);
 }
 
+/// Whether the surface water light is enabled. The menu's On setting is
+/// saved as empty and the launcher removes empty settings before starting.
+pub fn water_light_enabled() -> bool {
+    water_light_enabled_for(std::env::var_os("VICTORY_WATER_LIGHT").as_deref())
+}
+
+fn water_light_enabled_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|value| value != "0")
+}
+
+#[cfg(test)]
+#[test]
+fn water_light_menu_and_command_line_enable_the_same_pairing() {
+    use std::ffi::OsStr;
+
+    for (value, enabled) in [(None, true), (Some(""), true), (Some("1"), true), (Some("0"), false)] {
+        let effective = water_light_enabled_for(value.map(OsStr::new));
+        assert_eq!(effective, enabled, "water setting {value:?}");
+        for (digest, name) in WATER_PAIRED_PROGRAMS {
+            assert_eq!(
+                water_pair_name(digest, 32, effective, true),
+                enabled.then_some(name),
+                "water setting {value:?} for shader {name}"
+            );
+        }
+    }
+}
+
 fn water_pair(c: &Container) -> Option<&'static str> {
     water_pair_name(
         c.digest,
         lower::host_max_wave(),
-        std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|value| value == "1"),
+        water_light_enabled(),
         std::env::var_os("VICTORY_WATER_WAVE_PAIRS").is_none_or(|value| value != "0"),
     )
 }
