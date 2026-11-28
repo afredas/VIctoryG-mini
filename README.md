@@ -19,8 +19,8 @@
 | Your card | Frame generation | Limits |
 | --- | --- | --- |
 | GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
-| Other cards (no DLSS) | **AMD FSR 3 frame generation** | **2x at most, Series S profile only** (F1 menu, CONSOLE): without DLSS the game's own upscaler, which FSR 3 needs, only takes the Series S sizes. Not tested here |
+| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation** (DLSS frame generation needs an RTX 40 or later) | **2x at most**. DLSS upscaling still works on these cards, so the Series X profile is fine |
+| Other cards (no DLSS: AMD Radeon, Intel Arc) | **AMD FSR upscaling (FSR 4, or 3.1 where AMD's SDK has no FSR 4 for the card) + FSR 3 frame generation** | **2x at most**, either console profile: AMD's PC upscaler takes DLSS's place at the mode chosen in F1 > DLSS (`VICTORY_FSR_UPSCALE`), and FSR 3 frame generation reads its inputs. Needs `amd_fidelityfx_upscaler_dx12.dll` beside the other two (`victory get-fsr` fetches all three) |
 
 - **At every start the game tells you** which one your card runs, and why
   not if it can't, at the top of the picture for the first 30 seconds (and

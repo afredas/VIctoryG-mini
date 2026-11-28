@@ -102,6 +102,13 @@ const ABOUT_NO_DLSS: [&str; 3] = [
     "DOWNLOADED FROM NVIDIA ON GITHUB AT THE NEXT START",
     "(ABOUT 70 MB, ONCE). SAVE AND RESTART NOW DOES IT.",
 ];
+/// What is said while DLSS's row is picked on in a start where AMD's FSR upscales in its place
+/// (`VICTORY_FSR_UPSCALE`: a card without DLSS, AMD Radeon or Intel Arc).
+const ABOUT_FSR_UPSCALE: [&str; 3] = [
+    "NO DLSS ON THIS CARD: AMD FSR UPSCALES AT THIS MODE",
+    "INSTEAD (FSR 4 WHERE AMD OFFERS IT, ELSE FSR 3.1).",
+    "FRAME GENERATION IS THEN AMD FSR 3 (2X).",
+];
 /// Frame generation that this run did not start with: it is made ready only at a start with it
 /// on (a start with it ready but off held some PCs at 14 fps, #515, #574), so turning it on takes
 /// a restart; a run started with it on changes it, or turns it off, live.
@@ -121,7 +128,7 @@ const S_RES: &str = "VICTORY_MENU_S_RES";
 const S_MODES: [(&str, &str); 4] = [("1080", "dlaa"), ("720", "quality"), ("626", "balanced"), ("540", "performance")];
 const ABOUT_S_RES: [&str; 3] = [
     "THE SIZE THE GAME RENDERS AT. THE PICTURE IS 1920X1080.",
-    "OTHER THAN 720 NEEDS DLSS: THIS SETS ITS MODE (1080 IS",
+    "OTHER THAN 720 NEEDS DLSS OR FSR: SETS ITS MODE (1080 IS",
     "DLAA, 720 QUALITY, 626 BALANCED, 540 PERFORMANCE).",
 ];
 /// The note after the first Enter on it: the second one does it.
@@ -148,10 +155,10 @@ const STAGES: &[(&str, &str)] = &[("2", "2"), ("1", "1"), ("0", "0 OFF")];
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
     // The launcher's own choices.
-    Item { var: "VICTORY_MENU_DLSS", label: "DLSS", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
+    Item { var: "VICTORY_MENU_DLSS", label: "UPSCALER (DLSS OR FSR)", values: &[("quality", "QUALITY"), ("balanced", "BALANCED"), ("performance", "PERFORMANCE"), ("dlaa", "DLAA (NATIVE)"), ("off", "OFF")], live: false },
     Item { var: "VICTORY_MENU_FRAMEGEN", label: "FRAME GENERATION", values: &[("0", "OFF"), ("2", "2X"), ("3", "3X"), ("4", "4X"), ("5", "5X"), ("6", "6X (MOST)")], live: false },
     // DLSS Frame Generation where it runs (RTX 40 and later), else AMD's FSR 3 (2X only).
-    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (OLDER CARDS)")], live: false },
+    Item { var: "VICTORY_MENU_FG_TYPE", label: "FRAME GEN TYPE", values: &[("auto", "AUTO"), ("dlss", "DLSS"), ("fsr", "FSR 3 (AMD, RTX 20/30)")], live: false },
     // Someone else's mod (apps\victory\src\play.rs): downloaded at the next start, then loaded.
     Item { var: MFG, label: "MFG UNLOCKER (MOD, RTX 20/30)", values: UNSET_ON, live: false },
     Item { var: "VICTORY_MENU_FPS", label: "FRAME RATE CAP", values: &[("1000", "NONE"), ("120", "120"), ("60", "60"), ("30", "30 (THE GAME)")], live: false },
@@ -582,6 +589,11 @@ impl Menu {
             ABOUT_MFG
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == S_RES) {
             ABOUT_S_RES
+        } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
+            && !matches!(self.values[self.at].as_str(), "" | "off")
+            && std::env::var("VICTORY_FSR_UPSCALE").is_ok_and(|v| v.trim() == "1")
+        {
+            ABOUT_FSR_UPSCALE
         } else if ITEMS.get(self.at).is_some_and(|i| i.var == DLSS)
             && !matches!(self.values[self.at].as_str(), "" | "off")
             && std::env::var_os("VICTORY_STREAMLINE_DIR").is_none()

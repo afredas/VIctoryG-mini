@@ -16,6 +16,8 @@ $base = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-S
 $files = [ordered]@{
     'amd_fidelityfx_loader_dx12.dll'          = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
     'amd_fidelityfx_framegeneration_dx12.dll' = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
+    # FSR 4 upscaling (FSR 3.1 where AMD's SDK has no FSR 4 for the card), in DLSS's place on cards without it.
+    'amd_fidelityfx_upscaler_dx12.dll'        = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'
 }
 
 function Get-File([string]$Url, [string]$To) {
@@ -30,7 +32,7 @@ function Get-File([string]$Url, [string]$To) {
     $part
 }
 
-Write-Host "AMD FSR 3 frame generation (FidelityFX SDK $Tag), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 30 MB):"
+Write-Host "AMD FSR upscaling and frame generation (FidelityFX SDK $Tag), from github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK (about 90 MB):"
 New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($name in $files.Keys) {
     $to = Join-Path $bin $name
