@@ -248,42 +248,94 @@ pub(crate) fn kbm_gta() -> bool {
     *ON
 }
 
-/// Mouse motion as right-stick deflection: each poll's motion pushes the
-/// stick, which falls back to the centre with a 45 ms half-life once the
-/// mouse stops. The poll runs every 8 ms while the title may draw only a few
-/// frames a second; the half-life keeps a flick there long enough for the
-/// next frame to see it.
+/// Mouse motion as right-stick deflection. While the mouse moves, motion
+/// pushes the stick and piles up to it as before; once the mouse stops, the
+/// deflection is HELD, unchanged, for a time that grows with the distance
+/// moved (0.3 ms a pixel at sensitivity 1, up to 180 ms), and only then
+/// falls away fast. A title may draw only a few frames a second, and the
+/// old 45 ms half-life lost a sharp flick between two of them: the mouse
+/// had stopped and the stick had settled before the title's next read, so
+/// a quick move turned nothing while a slow one, read every frame, felt
+/// exactly like a stick. Held, a flick stays on the stick over as many of
+/// the title's frames as it is owed, whatever its frame rate: each of them
+/// turns at the rate the deflection asks for, and the angle adds up to the
+/// distance the mouse travelled.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseLook {
-    vx: f32,
-    vy: f32,
+    /// The deflection last asked for, per axis.
+    held: [f32; 2],
+    /// Milliseconds of hold left, per axis, signed with the deflection.
+    hold: [f32; 2],
 }
 
 #[cfg(any(windows, test))]
 impl MouseLook {
     /// Deflection per pixel at sensitivity 1.
     const BASE_SENS: f32 = 0.022;
-    const HALF_LIFE_SECS: f32 = 0.045;
+    /// Milliseconds of hold per pixel at sensitivity 1, and the ceiling of
+    /// one flick's hold.
+    const HOLD_MS_PER_PX: f32 = 0.3;
+    const MAX_HOLD_MS: f32 = 180.0;
+    /// The half-life a deflection falls back on once its hold ran out.
+    const FALL_SECS: f32 = 0.02;
     /// What is left of a deflection when it is put to zero, with the mouse at rest.
     const DEADZONE: f32 = 0.015;
+
+    /// One axis: `d` is the motion, `sign` maps it to stick polarity (the y
+    /// axis flips with `invert_y`), `dt_ms` is the time since the last poll.
+    fn axis(&mut self, i: usize, d: i32, sign: f32, dt_ms: f32, sens: f32) -> f32 {
+        let (v, h) = (self.held[i], self.hold[i]);
+        let (v, h) = if d != 0 {
+            let wanted = (d as f32 * sign * Self::BASE_SENS * sens).clamp(-1.0, 1.0);
+            // The same way as the stick already leans: pile on, easing off
+            // between the mouse's events. The other way: start fresh, a
+            // reversal should read as one at once.
+            let v = if wanted != 0.0 && v != 0.0 && wanted.signum() == v.signum() {
+                let pile = 0.5_f32.powf(dt_ms * 0.001 / Self::FALL_SECS);
+                (v * pile + wanted).clamp(-1.0, 1.0)
+            } else {
+                wanted
+            };
+            // Motion the other way spends the hold left from this way.
+            let h = (h + d as f32 * sign * Self::HOLD_MS_PER_PX * sens).clamp(
+                -Self::MAX_HOLD_MS,
+                Self::MAX_HOLD_MS,
+            );
+            (v, h)
+        } else if h != 0.0 {
+            // At rest with hold left: keep asking for the same deflection
+            // until the hold's time is spent, then fall away for the rest
+            // of this poll.
+            let s = h.signum();
+            let used = dt_ms.min(h.abs());
+            let h = if h - s * used == 0.0 { 0.0 } else { h - s * used };
+            let v = if h == 0.0 && v != 0.0 {
+                let fell = (dt_ms - used).max(0.0) * 0.001;
+                let v = v * 0.5_f32.powf(fell / Self::FALL_SECS);
+                if v.abs() < Self::DEADZONE { 0.0 } else { v }
+            } else {
+                v
+            };
+            (v, h)
+        } else {
+            // At rest, nothing held: fall back to the centre.
+            let v = v * 0.5_f32.powf(dt_ms * 0.001 / Self::FALL_SECS);
+            (if v.abs() < Self::DEADZONE { 0.0 } else { v }, 0.0)
+        };
+        self.held[i] = v;
+        self.hold[i] = h;
+        v
+    }
 
     /// Up positive, as the stick: a mouse moved up (negative `dy`) pushes it
     /// up, unless `invert_y`.
     fn step(&mut self, dx: i32, dy: i32, dt: Duration, sens: f32, invert_y: bool) -> (f32, f32) {
-        let decay = 0.5_f32.powf(dt.as_secs_f32().clamp(0.001, 0.25) / Self::HALF_LIFE_SECS);
-        let scale = Self::BASE_SENS * sens;
+        let dt_ms = dt.as_secs_f32().clamp(0.001, 0.25) * 1000.0;
         let y_sign = if invert_y { 1.0 } else { -1.0 };
-        self.vx = (self.vx * decay + dx as f32 * scale).clamp(-1.0, 1.0);
-        self.vy = (self.vy * decay + dy as f32 * scale * y_sign).clamp(-1.0, 1.0);
-        // Only at rest: a one-pixel motion at a low sensitivity still counts.
-        if dx == 0 && self.vx.abs() < Self::DEADZONE {
-            self.vx = 0.0;
-        }
-        if dy == 0 && self.vy.abs() < Self::DEADZONE {
-            self.vy = 0.0;
-        }
-        (self.vx, self.vy)
+        let x = self.axis(0, dx, 1.0, dt_ms, sens);
+        let y = self.axis(1, dy, y_sign, dt_ms, sens);
+        (x, y)
     }
 }
 
@@ -2359,6 +2411,25 @@ mod tests {
         // Sensitivity scales it.
         let (slow, fast) = (MouseLook::default().step(5, 0, POLL, 0.5, false).0, MouseLook::default().step(5, 0, POLL, 2.0, false).0);
         assert!((fast - 4.0 * slow).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_flick_holds_the_stick_until_its_distance_is_paid_for() {
+        let mut look = MouseLook::default();
+        assert_eq!(look.step(400, 0, POLL, 1.0, false).0, 1.0);
+        // The flick's 120 ms of hold outlive a title that draws at 5 frames
+        // a second: 96 ms after the mouse stopped the stick is still full.
+        for _ in 0..12 {
+            assert_eq!(look.step(0, 0, Duration::from_millis(8), 1.0, false).0, 1.0);
+        }
+        // And a reversal reads as one at once, not as easing back through
+        // the centre; the hold turns the other way with it.
+        assert_eq!(look.step(-400, 0, Duration::from_millis(8), 1.0, false).0, -1.0);
+        // It settles fully within the ceiling, all the way to the centre.
+        for _ in 0..40 {
+            look.step(0, 0, Duration::from_millis(8), 1.0, false);
+        }
+        assert_eq!(look.step(0, 0, Duration::from_millis(8), 1.0, false).0, 0.0);
     }
 
     #[test]
