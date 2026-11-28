@@ -480,7 +480,8 @@ impl Lander {
     ///
     /// # Safety
     /// [`crate::land::piece`]'s, and `held` is this copy's CPU side at
-    /// `title`.
+    /// `title`; `copy` is that copy, which the job holds until `notes` are
+    /// flushed.
     pub(crate) unsafe fn land(
         &self,
         title: usize,
@@ -488,6 +489,7 @@ impl Lander {
         held: *mut u8,
         parts: &[(usize, usize)],
         notes: &mut crate::land::Notes,
+        copy: *const crate::shadow::Shadow,
     ) -> Vec<(usize, usize)> {
         let Some(end) = parts.last().map(|p| p.1).filter(|&e| e > 0) else {
             return Vec::new();
@@ -594,7 +596,7 @@ impl Lander {
         // Written, as far as anything asks (noted when the job's notes are
         // flushed, after the pages are inaccessible).
         let spans: Vec<(usize, usize)> = out.iter().map(|&(a, b)| (title + a, b - a)).collect();
-        notes.ahead(&spans);
+        notes.ahead(&spans, copy);
         without(parts, &out)
     }
 }

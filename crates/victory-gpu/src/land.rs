@@ -486,8 +486,10 @@ pub(crate) struct Notes {
     /// Per piece, from the first such page to the last: address, bytes.
     spans: Vec<(usize, usize)>,
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
-    /// copy it was landed through (which the job holds until the flush).
-    landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    /// copy it was landed through (which the job holds until the flush);
+    /// and whether it was not put in at all, but left ahead in that copy
+    /// ([`Notes::ahead`]).
+    landed: Vec<(usize, *const crate::shadow::Shadow, bool)>,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -524,8 +526,11 @@ impl Notes {
     /// the flush as written, as what is put in beside the guards is, so
     /// that everything else that reads the memory by the journal (textures,
     /// descriptors, other copies' trackers) takes it again, and faults it in.
-    /// No copy is noted as up to date with it: the lazy one skips it anyway.
-    pub(crate) fn ahead(&mut self, spans: &[(usize, usize)]) {
+    /// The lazy copy `copy` it stays in holds it, and is noted as up to date
+    /// with the block where it alone left pages there
+    /// ([`crate::shadow::Shadow::landed_ahead`]): else it would take its
+    /// whole span as written again at every refresh, only to skip it.
+    pub(crate) fn ahead(&mut self, spans: &[(usize, usize)], copy: *const crate::shadow::Shadow) {
         for &(at, len) in spans {
             for page in at / PAGE..(at + len).div_ceil(PAGE) {
                 if self.pages.last() != Some(&page) {
@@ -533,7 +538,7 @@ impl Notes {
                 }
             }
             self.spans.push((at, len));
-            self.landed.push((at / BLOCK, std::ptr::null()));
+            self.landed.push((at / BLOCK, copy, true));
         }
     }
 
@@ -547,14 +552,17 @@ impl Notes {
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
             for (block, before) in blocks {
-                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| l.1);
-                let Some(copy) = through.next() else {
+                let mut through = self.landed.iter().filter(|l| l.0 == block).map(|l| (l.1, l.2));
+                let Some((copy, ahead)) = through.next() else {
                     continue;
                 };
-                if !copy.is_null() && through.all(|other| other == copy) {
+                // One copy alone, all put beside the guards or all left
+                // ahead in it.
+                if !copy.is_null() && through.all(|other| other == (copy, ahead)) {
                     // SAFETY: the job holds its copies until this is done.
                     let copy = unsafe { &*copy };
-                    TAKEN[1].fetch_add(u64::from(copy.landed(block, before, now)), Ordering::Relaxed);
+                    let held = if ahead { copy.landed_ahead(block, before, now) } else { copy.landed(block, before, now) };
+                    TAKEN[1].fetch_add(u64::from(held), Ordering::Relaxed);
                 }
             }
         }
@@ -686,7 +694,7 @@ unsafe fn piece_at(
         // Not through a copy that is not to be noted, if that is asked: the
         // block then has two.
         let through = if missing == 0 { copy } else { std::ptr::null() };
-        notes.landed.push((title / BLOCK, through));
+        notes.landed.push((title / BLOCK, through, false));
     }
     count(stat::NEW_PIECES, u64::from(new_pages > 0));
     count(stat::PAGES, pages);

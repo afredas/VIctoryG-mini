@@ -5001,7 +5001,7 @@ impl Shadow {
                 // the CPU's side alone; the rest lands below, with the
                 // lazy copy's lock let go again.
                 // SAFETY: as below.
-                parts = unsafe { lazy.land(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, notes) };
+                parts = unsafe { lazy.land(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, notes, self) };
             }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
@@ -5103,6 +5103,39 @@ impl Shadow {
             return false;
         };
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
+        if held {
+            *at = (*at).max(now);
+        }
+        held
+    }
+
+    /// [`Shadow::landed`] of what this lazy copy holds ahead of title memory
+    /// (`crate::lazy`): its pages in 64 KiB block `block` were noted as
+    /// written with number `now` for everything else that reads the memory;
+    /// this copy holds exactly the card's bytes there, and is noted as up to
+    /// date with the block if it was with the block's last write before
+    /// (`before`). Without that it would take its whole span as written at
+    /// every refresh, only to skip what is ahead.
+    ///
+    /// The guards' bit [`Shadow::landed`] asks for is not: lazy copies are
+    /// of write-watched private memory, never guarded. A write of the
+    /// title's there that no asking has noted yet (the block's other pages,
+    /// landed as before in this job, say) is in the kernel's bits, and the
+    /// next asking notes it with a number above `now`; one noted already has
+    /// a number up to `before`, which the copy took, or it is not noted as
+    /// up to date.
+    pub(crate) fn landed_ahead(&self, block: usize, before: u64, now: u64) -> bool {
+        if self.lazy.load(Ordering::Acquire) < 2 {
+            return false;
+        }
+        let Some(page) = block.checked_sub(self.start as usize / PAGE) else {
+            return false;
+        };
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(at) = copied.get_mut(page) else {
+            return false;
+        };
+        let held = *at != 0 && *at >= before;
         if held {
             *at = (*at).max(now);
         }
@@ -5540,15 +5573,38 @@ mod lazy_tests {
         let (shadow, block) = lazy_copy(9);
         let title = shadow.start as usize;
         let tracker = crate::watch::track(title, LEN, false).expect("write-watched memory");
-        // What the copy was made of, taken.
+        // What the copy was made of, taken, by both.
         tracker.take(title, title + LEN);
         assert_eq!(tracker.take(title, title + LEN), vec![]);
+        assert_eq!(shadow.update(title, LEN), LEN);
+        // (Sent up, as before the next submission.)
+        shadow.take_dirty();
+        assert_eq!(shadow.update(title, LEN), 0);
         let mut now = held(&shadow).to_vec();
-        now[..3 * PIECE].iter_mut().step_by(64).for_each(|b| *b ^= 0x81);
+        for round in 0..3u8 {
+            now[..3 * PIECE].iter_mut().step_by(64).for_each(|b| *b ^= 0x81 ^ round);
+            land(&shadow, &now, 0..3);
+            assert_eq!(ahead(&shadow), 3 * PIECE, "left behind");
+            let told = tracker.take(title, title + LEN);
+            assert!(told.iter().any(|&(a, b)| a <= title && title + 3 * PIECE <= b), "told {told:x?}, round {round}");
+            // The lazy copy is up to date with it: nothing to refresh.
+            assert_eq!(shadow.update(title, LEN), 0, "round {round}");
+            assert_eq!(held(&shadow)[..3 * PIECE], now[..3 * PIECE]);
+        }
+        // A block with pages ahead and one the title wrote, landed as before:
+        // the copy takes that page again (the kernel names it), and holds
+        // the title's byte beside the card's.
+        let page = PIECE + 2 * PAGE;
+        crate::lazy::land_range(title + page, PAGE);
+        // SAFETY: inside the allocation, read-write now.
+        unsafe { ((title + page + 5) as *mut u8).write_volatile(0xEE) };
+        now[..3 * PIECE].iter_mut().step_by(64).for_each(|b| *b ^= 0x42);
         land(&shadow, &now, 0..3);
-        assert_eq!(ahead(&shadow), 3 * PIECE, "left behind");
-        let told = tracker.take(title, title + LEN);
-        assert!(told.iter().any(|&(a, b)| a <= title && title + 3 * PIECE <= b), "told {told:x?}");
+        assert_eq!(ahead(&shadow), 3 * PIECE - PAGE);
+        assert!(shadow.update(title, LEN) > 0, "the title's write is taken");
+        assert_eq!(held(&shadow)[page + 5], 0xEE);
+        assert_eq!(held(&shadow)[page + 64], now[page + 64]);
+        now[page + 5] = 0xEE;
         let mut got = vec![0u8; 3 * PIECE];
         crate::host::copy_mapped(got.as_mut_ptr(), title as *const u8, got.len(), false);
         assert_eq!(got, now[..3 * PIECE]);
