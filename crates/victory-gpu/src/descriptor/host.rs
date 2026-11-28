@@ -1287,10 +1287,11 @@ impl TextureQueue {
                 if !again {
                     c[4] = c[4].max(frame.saturating_sub(w.written));
                 }
-                if w.looks > 0 || w.mapped > 0 {
-                    // (Only these can wait for a look again: `recheck`
-                    // leaves a look, `partly` some bytes mapped.)
-                    due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                if again {
+                    due.recheck.push((w.written, index, w.write, Some(w.checked)));
+                } else if w.looks > 0 || w.mapped > 0 {
+                    // Partially mapped or waiting-for-memory slots come first.
+                    due.again.push((w.written, index, w.write));
                 } else {
                     due.fresh.push((w.written, index, w.write));
                 }
@@ -1322,12 +1323,14 @@ pub(crate) enum Told {
 }
 
 /// The slots due, taken from the queue ([`TextureQueue::due_and_census`]):
-/// (frame written, slot, write number) of those looked at before, with what
-/// [`TextureQueue::checked`] says of them, and of the others.
+/// `again` (partially mapped or retried slots), `fresh` (never uploaded yet),
+/// and `recheck` (already uploaded whole, periodic blind-write fingerprint
+/// checks).
 #[derive(Default)]
 struct Due {
-    again: Vec<(u64, u32, u64, Option<Checked>)>,
+    again: Vec<(u64, u32, u64)>,
     fresh: Vec<(u64, u32, u64)>,
+    recheck: Vec<(u64, u32, u64, Option<Checked>)>,
 }
 
 impl Due {
@@ -1339,24 +1342,42 @@ impl Due {
 
     /// [`Due::order`], and beside it what [`TextureQueue::checked`] said of
     /// each when they were taken.
+    ///
+    /// Order:
+    /// 1. `again` (partially uploaded / waiting-for-memory slots), newest first.
+    /// 2. `fresh` (never uploaded yet, currently showing stand-in), newest & oldest interleaved.
+    /// 3. `recheck` (already uploaded whole, speculative fingerprint re-scans), newest first.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
-        let Due { mut again, mut fresh } = self;
+        if max == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let Due { mut again, mut fresh, mut recheck } = self;
         // By the number of the write, counted over the run.
         again.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
         fresh.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
-        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
+        recheck.sort_unstable_by_key(|e| std::cmp::Reverse(e.2));
+        let cap = (again.len() + fresh.len() + recheck.len()).min(max);
+        let mut order: Vec<(u32, u64)> = Vec::with_capacity(cap);
+        let mut known: Vec<Option<Checked>> = Vec::with_capacity(cap);
+        for &(_, index, write) in again.iter().take(max) {
+            order.push((index, write));
+            known.push(None);
+        }
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
             order.push((fresh[new].1, fresh[new].2));
+            known.push(None);
             new += 1;
             if new < old && order.len() < max {
                 old -= 1;
                 order.push((fresh[old].1, fresh[old].2));
+                known.push(None);
             }
         }
-        order.truncate(max);
-        known.resize(order.len(), None);
+        for &(_, index, write, checked) in recheck.iter().take(max - order.len()) {
+            order.push((index, write));
+            known.push(checked);
+        }
         (order, known)
     }
 }
@@ -6717,6 +6738,9 @@ mod tests {
             assert_eq!(*knew, q.checked(index));
         }
         assert_eq!(known.iter().filter(|k| k.is_some()).count(), 1);
+        // Priority order: retried (`again`, 32) -> unuploaded (`fresh`, 33/30) -> speculative (`recheck`, 31).
+        let slots: Vec<u32> = order.iter().map(|&(idx, _)| idx).collect();
+        assert_eq!(slots, [32, 33, 30, 31]);
         let (order, known) = q.due_and_census(u64::MAX).0.ordered(1);
         assert_eq!((order.len(), known.len()), (1, 1));
     }
