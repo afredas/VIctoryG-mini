@@ -38,10 +38,15 @@ function Find-GameDir {
 
 if (-not $GameDir) { $GameDir = Find-GameDir }
 if (-not (Test-GameDir $GameDir)) {
-    Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder.'
-    exit 1
+    if ($Check) {
+        $gameExe = 'not found (put its path in game_dir.txt)'
+    } else {
+        Write-Host 'Game folder not found. Put its full path on the first line of game_dir.txt in this folder.'
+        exit 1
+    }
+} else {
+    $gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 }
-$gameExe = Join-Path $GameDir 'game_scarlett_master.exe'
 
 switch ($Mode) {
     '1' { $opts = @{ FrameGen = $true }; $what = 'Series X 2560x1440, DLSS Quality, frame generation 2x' }
