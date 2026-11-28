@@ -191,6 +191,7 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS (HEADS MAY BE MISSING)", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_SWAP_BUFFERS", label: "SWAP CHAIN BUFFERS", values: &[("", "3 (TRIPLE)"), ("2", "2 (DOUBLE)")], live: false },
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 8] = [

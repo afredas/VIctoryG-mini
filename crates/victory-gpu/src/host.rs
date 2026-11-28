@@ -9617,7 +9617,22 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+fn swap_buffers_from(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok())
+        .map_or(3, |n| n.clamp(2, 4))
+}
+
+/// Swap chain back buffer count (`VICTORY_SWAP_BUFFERS`, 2..=4; 3 by default).
+/// Three buffers let a frame be prepared, rendered and presented in parallel
+/// when presents are sent ahead (`late_free_present`), avoiding stalls waiting
+/// for a back buffer to retire.
+pub(crate) fn swap_buffers() -> u32 {
+    static BUFFERS: OnceLock<u32> = OnceLock::new();
+    *BUFFERS.get_or_init(|| {
+        let raw = std::env::var("VICTORY_SWAP_BUFFERS").ok();
+        swap_buffers_from(raw.as_deref())
+    })
+}
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
@@ -10275,7 +10290,7 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                    .ResizeBuffers(swap_buffers(), width, height, format, chain_flags(p.tearing))
             };
             match resized {
                 Ok(()) => {
@@ -10561,7 +10576,8 @@ impl Host {
         unsafe {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let tearing = tearing(&factory);
-            tracing::info!(tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
+            let buffers = swap_buffers();
+            tracing::info!(buffers, tearing, "swap chain: frames shown as soon as presented (VICTORY_TEARING=0: at the next refresh)");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
@@ -10571,7 +10587,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: BUFFERS,
+                BufferCount: buffers,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: chain_flags(tearing).0 as u32,
                 ..Default::default()
@@ -10723,6 +10739,23 @@ mod title_window_tests {
     fn a_pseudo_console_alone_is_no_window_to_present_to() {
         assert_eq!(pick_title_window(&[window(1, false, false)]), None);
         assert_eq!(pick_title_window(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod swap_buffers_tests {
+    use super::swap_buffers_from;
+
+    #[test]
+    fn defaults_to_triple_and_clamps_range() {
+        assert_eq!(swap_buffers_from(None), 3);
+        assert_eq!(swap_buffers_from(Some("")), 3);
+        assert_eq!(swap_buffers_from(Some("invalid")), 3);
+        assert_eq!(swap_buffers_from(Some("2")), 2);
+        assert_eq!(swap_buffers_from(Some(" 3 ")), 3);
+        assert_eq!(swap_buffers_from(Some("4")), 4);
+        assert_eq!(swap_buffers_from(Some("1")), 2);
+        assert_eq!(swap_buffers_from(Some("8")), 4);
     }
 }
 
