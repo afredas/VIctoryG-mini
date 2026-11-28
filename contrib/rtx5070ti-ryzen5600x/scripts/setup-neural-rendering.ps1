@@ -48,11 +48,17 @@ $keys = [ordered]@{
     'Menu'      = [ordered]@{ ShortcutKey = '0x2D' }      # Insert
     'Libraries' = [ordered]@{ NvngxDlssPath = $StreamlineDir }
     'Log'       = [ordered]@{ LogToFile = 'true'; LogLevel = '2' }
-    # The release's "Max quality" preset: the model after the upscaler, at 100 %, every frame. The CPU
-    # is the limit on a Ryzen 5 5600X (the card is 30-45 % busy), so the model's cost does not show.
-    # Pre-SR, 67 %, cache intervals and passes are in its menu (Insert, DLSS 5 tab).
-    'DlssNr'    = [ordered]@{ Enabled = 'true'; CacheEnabled = 'true'; CacheInterval = '1'; PreSr = 'false'
-                              WorkingScale = '1.0'; JbuUpsample = 'true'; CacheRefreshBlend = '1.0'; WhitePointSource = '3' }
+    # The model on a compute queue of its own, every third frame, after the upscaler (CacheAsync needs
+    # that placement), its edit carried along the motion vectors to the frames between. Run every frame
+    # on the title's queue, the layer's submitting thread waited for it whenever the title read memory
+    # the card writes mid-frame: with DLAA at 2560x1440 on an RTX 5070 Ti that cost 10-25 % of the
+    # rendered frame rate in light scenes. Measured live against off, every frame, every second frame
+    # (also at 80 %) with measure-neural-rendering.ps1: this one waited least, 2-4 ms per frame against
+    # 1-2 with the model off (README). The model at 80 % of the frame, enlarged edge-aware (as measured).
+    # Other placements, intervals and passes are in its menu (Insert).
+    'DlssNr'    = [ordered]@{ Enabled = 'true'; CacheEnabled = 'true'; CacheInterval = '3'; CacheAsync = 'true'
+                              PreSr = 'false'; WorkingScale = '0.8'; JbuUpsample = 'true'; CacheRefreshBlend = '1.0'
+                              WhitePointSource = '3' }
 }
 $out = New-Object System.Collections.Generic.List[string]
 $written = @{}

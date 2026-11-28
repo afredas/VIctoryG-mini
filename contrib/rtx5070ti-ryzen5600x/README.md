@@ -5,9 +5,10 @@ what they want; nothing here is meant to be taken whole.
 
 ![Bridge over the bay](images/in-game-bridge.webp)
 ![Dive shop parking lot](images/in-game-dive-shop.webp)
+![Marina by the overpass](images/in-game-marina.webp)
 
-*Series X profile, DLAA at 2560x1440, DLSS model K, DLSS 5 Neural Rendering (OptiScaler DLSS5, "Max
-quality"), DLSS Frame Generation 3X.*
+*Series X profile, DLAA at 2560x1440, DLSS model K, DLSS 5 Neural Rendering (OptiScaler DLSS5),
+DLSS Frame Generation 3X.*
 
 ## The PC
 
@@ -28,9 +29,13 @@ The layer is CPU-bound here, by a wide margin:
 - The thread that prepares submissions worked **58-67 ms of each frame**.
 - The card is only **30-45 % busy** (the frame line's "card about N% busy").
 
-So anything that only costs the card (resolution, DLAA, the DLSS model, even DLSS 5) is close to free
-here, and anything that saves card time does not move the frame. The RTX 5070 Ti Laptop notes in
+So anything that only costs the card (resolution, DLAA, the DLSS model) is close to free here, and
+anything that saves card time does not move the frame. The RTX 5070 Ti Laptop notes in
 `docs/findings.md` reached the same conclusion from the other side.
+
+Those numbers are from the Series S profile with DLSS Quality. With the Series X profile and DLAA at
+2560x1440 the card is busier (60-80 % by the same count in light scenes), and DLSS 5 run every frame
+did cost frame rate there; see [What DLSS 5 costs](#what-dlss-5-costs) below.
 
 ## Results
 
@@ -133,6 +138,52 @@ have played for 17 and 34 minutes. `scripts/play.ps1 -NeuralRendering` starts ag
 happens. A native integration (calling the model after the layer's own DLSS evaluation, without
 OptiScaler's hooks) would avoid it; it is not attempted here.
 
+### What DLSS 5 costs
+
+**From the play logs.** The Series X / DLAA / frame generation 3X sessions with and without DLSS 5
+were compared second by second, in scenes of the same weight (list calls per frame):
+
+- **The CPU loses nothing.** The list-translation threads spend the same ~9 us per call and the
+  submitting thread the same per frame; OptiScaler's hooks do not show.
+- **The card does.** The model (here before DLAA, at 2560x1440) ran every frame on the title's own
+  queue. Whenever the title reads memory the card writes in the middle of a frame (the log's "title
+  memory read" in the card waits), the submitting thread waited for the model too: **9-13 ms per
+  frame**, against 4-5 without DLSS 5.
+- Light scenes (25-45k calls), where DLAA at 1440p already keeps the card near its limit: 18.0 -> 14-15
+  and 15.8 -> 12-14 fps rendered (**-10 to -22 %**). Heavy scenes (45-70k calls), where the CPU is the
+  limit: no difference. About -11 % over a session, ~5 fps on screen with frame generation 3X.
+
+**A live, static comparison.** `scripts/measure-neural-rendering.ps1` switches DLSS 5 between five
+settings every 36 s through OptiScaler's live-settings file (`dlssnr-set.txt`, applied within a second,
+no restart), in the order A B C D E E D C B A, and `scripts/compare-neural-rendering.py` reads the
+game's log for each. **This test was static:** a closed indoor scene (Jason's bathroom), character and
+camera still for the ~6 minutes, only to compare the settings against each other. A first run was
+discarded because a GPU miner was running beside it. Even standing still, the scene's weight swung by
+itself between ~26k and ~50k calls per frame within seconds, so besides the plain averages each
+setting has a straight-line fit of frame time and card wait against calls per frame, read at the same
+weights for all (standard errors 0.8-3 ms of frame time; 4.6 for the 80 % setting at 28k, which had few
+light seconds):
+
+| Setting (DLSS 5) | 28k calls (light) | 36k calls | 45k calls (heavy) |
+|---|---|---|---|
+| Off | 18.9 fps, wait 1.6 ms | 15.5 fps, wait 1.3 ms | 12.9 fps, wait 1.0 ms (few seconds, two hitches) |
+| Every frame, before DLAA (what was played) | 14.2 fps, wait 17.9 ms | 14.3 fps, wait 12.5 ms | 14.4 fps, wait 6.4 ms |
+| Every 2nd frame, before DLAA | 17.0 fps, wait 12.8 ms | 15.2 fps, wait 12.0 ms | 13.6 fps, wait 11.1 ms |
+| Every 2nd frame, before DLAA, model at 80 % | 13.8 fps, wait 7.1 ms | 14.4 fps, wait 6.2 ms | 15.0 fps, wait 5.1 ms |
+| **Own compute queue, every 3rd frame, after DLAA** | **16.8 fps, wait 4.1 ms** | **15.6 fps, wait 3.3 ms** | **14.6 fps, wait 2.4 ms** |
+
+*Rendered frames per second (frame generation multiplies them on screen); "wait" is the submitting
+thread waiting for the card, ms per frame.*
+
+- **Every second frame did not help:** on each frame the model runs, the whole wait comes back, and in
+  heavy scenes it waited more than every frame.
+- **The model on its own compute queue every third frame** (`CacheAsync=true`, `CacheInterval=3`,
+  `PreSr=false`) waited least, close to off, and is best or level at every scene weight. In light scenes
+  it costs -11 % against off, where every frame cost -25 %. `setup-neural-rendering.ps1` now writes it.
+  It needs the model after the upscaler, and its edit reaches the screen two frames later, carried along
+  the motion vectors. At ~15 rendered fps that is ~130 ms; how it looks **in motion** was not measured
+  here (F6 compares it with the model every frame and with off).
+
 ## Findings worth knowing on this hardware
 
 - **DLAA on Series S crashes at load**: the scene goes from 1280x720 to 1920x1080, the title's own
@@ -156,6 +207,8 @@ OptiScaler's hooks) would avoid it; it is not attempted here.
 |---|---|
 | `scripts/play.ps1` | The launcher wrapper used for the results: warm-up start, automatic reopen, timer, the options above |
 | `scripts/setup-neural-rendering.ps1` | Builds `optiscaler-dlss5` and links NVIDIA's DLLs beside `victory.exe` |
+| `scripts/measure-neural-rendering.ps1` | Times five DLSS 5 settings live at one spot (F8 in the game; `play.ps1 -MeasureNeural` starts it) |
+| `scripts/compare-neural-rendering.py` | Frame rate and card waits per DLSS 5 setting from the game's log, at the same scene weight |
 | `scripts/close-background-apps.ps1` | Closes background programs before playing (`-WhatIf` lists them) |
 | `scripts/compare-logs.py` | Compares fixed-spot runs from the frame-rate lines, with standard errors |
 | `config/victory-settings.example.txt` | The F1 choices behind the screenshots |

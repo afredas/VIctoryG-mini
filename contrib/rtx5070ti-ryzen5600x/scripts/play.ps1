@@ -10,6 +10,8 @@
 #    game_scarlett_master.exe+0x2215c35 (about one start in three on this PC, every build) and, with
 #    -NeuralRendering, when the title's watchdog (+0x23cf683) ends a start that stalled in the intro.
 #  - -Seconds N: closes the game after N seconds (fixed-spot measurements; compare-logs.py).
+#  - -MeasureNeural: -NeuralRendering plus measure-neural-rendering.ps1 in a minimised window (F8 at a
+#    spot in the game times five DLSS 5 settings live; then compare-neural-rendering.py).
 #
 # Example (the settings of the screenshots; the F1 menu's saved choices go over these):
 #   .\play.ps1 -GameExe 'D:\Games\<game>\game_scarlett_master.exe' -FrameGenX 3 -DlssModel k -Fullscreen -NeuralRendering
@@ -24,9 +26,11 @@ param(
     [ValidateSet('', 'k', 'j', 'l', 'm')][string]$DlssModel = 'k',
     [switch]$Fullscreen,
     [switch]$NeuralRendering,
+    [switch]$MeasureNeural,
     [int]$Seconds = 0
 )
 $ErrorActionPreference = 'Stop'
+if ($MeasureNeural) { $NeuralRendering = [switch]$true }
 $repo = Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent
 $victory = Join-Path $repo 'target\release\victory.exe'
 $play = Join-Path $repo 'scripts\play-foxhound.ps1'
@@ -70,6 +74,10 @@ if ($Dlss) { $opts.Dlss = $Dlss }
 if ($DlssModel) { $opts.More.VICTORY_DLSS_PRESET = $DlssModel }
 if ($Fullscreen) { $opts.More.VICTORY_FULLSCREEN = '1' }
 if ($NeuralRendering) { $opts.More.VICTORY_NEURAL = '1' }
+# Windows PowerShell 5.1's Start-Process does not quote an argument with spaces: pass one line.
+if ($MeasureNeural) {
+    Start-Process powershell.exe -WindowStyle Minimized -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $PSScriptRoot 'measure-neural-rendering.ps1') + '"') | Out-Null
+}
 
 function Start-Game([int]$timer) {
     for ($try = 1; $try -le 4; $try++) {
