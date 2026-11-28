@@ -1017,6 +1017,18 @@ pub(crate) fn relay_fetched(number: u64) {
     RELAY_FETCHED.fetch_max(number, Ordering::AcqRel);
 }
 
+/// The number of the last send of changed ranges to the card that the card
+/// has run (not only queued ahead of whatever comes later, as
+/// [`RELAY_FETCHED`]): a flight landed ran behind its sends, a fetch waited
+/// for ran behind those before it. What `crate::lazy::fetch` leaves with the
+/// card alone must hold every send it does not wait for.
+static CARD_RAN: AtomicU64 = AtomicU64::new(0);
+
+/// The card has run every send up to `number` ([`CARD_RAN`]).
+pub(crate) fn card_ran(number: u64) {
+    CARD_RAN.fetch_max(number, Ordering::AcqRel);
+}
+
 /// With [`relay`]: how many submissions that are not copied back yet
 /// declared each range shaders may be writing (range, count, the last
 /// submission that declared it).
@@ -5090,9 +5102,10 @@ impl Shadow {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut avoid: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            // (Sends a merged fetch ran behind the card has had: the copy
-            // keeps their notes until it sends again, maybe never.)
-            sent.near(RELAY_FETCHED.load(Ordering::Acquire), lo, hi, &mut avoid);
+            // (Sends the card has run: the copy keeps their notes until it
+            // sends again, maybe never. Not those only queued ahead of the
+            // fetches, `RELAY_FETCHED`: the fetch on demand waits for none.)
+            sent.near(CARD_RAN.load(Ordering::Acquire), lo, hi, &mut avoid);
             avoid.into_iter().map(|(a, b)| (start + a, start + b)).collect()
         };
         // SAFETY: the CPU side's mapping holds `[lo, hi)` (checked above);
@@ -5734,10 +5747,12 @@ mod lazy_tests {
         }
         // Not to be left out: a block with title bytes still to go up.
         shadow.card.as_ref().unwrap().dirty.lock().unwrap().push((3 * PIECE + 100, 3 * PIECE + 200));
-        // Nor one with bytes sent after the fetches merged so far; one with
-        // bytes sent before them is (the copy keeps the note of its first
-        // send, all of it, until it sends again).
-        crate::shadow::relay_fetched(1);
+        // Nor one with bytes sent after what the card has run, even if
+        // queued ahead of every fetch still to merge; one with bytes the
+        // card has run is (the copy keeps the note of its first send, all
+        // of it, until it sends again).
+        crate::shadow::card_ran(1);
+        crate::shadow::relay_fetched(1 << 41);
         *shadow.card.as_ref().unwrap().sent.lock().unwrap() = super::SentRuns::of(&[(0, LEN, 1), (3 * PIECE + PAGE + 8, 3 * PIECE + PAGE + 16, 1 << 40)]);
         let mut claimed = Vec::new();
         let mut fetched = Vec::new();

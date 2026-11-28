@@ -5107,6 +5107,8 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
+        // The card has run these flights, and so the sends they ran behind.
+        crate::shadow::card_ran(plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0));
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -5372,6 +5374,8 @@ impl Host {
         }
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
+        // (And the card has run them: the fetch behind them was waited for.)
+        crate::shadow::card_ran(after);
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
@@ -6468,7 +6472,10 @@ impl Host {
         // be merged is older than the sends to card copies so far, and
         // their notes can go.
         if relay() {
-            crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
+            let sent = *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+            crate::shadow::relay_fetched(sent);
+            // (Run, too: the submission was waited for.)
+            crate::shadow::card_ran(sent);
         }
         batch.give_back();
         working(was_working);
