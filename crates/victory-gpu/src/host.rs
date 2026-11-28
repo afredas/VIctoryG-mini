@@ -2964,10 +2964,6 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
-/// For one plan of copies in the card's memory, with [`relay`]: `flags`
-/// holds, for every piece of every range of the plan, the copy, the
-/// piece's number in the copy and whether the compare flagged it there (or
-/// did not run). The pieces to fetch, under whichever range, in order: all
 /// Test only (`VICTORY_LAND_NEVER_LEN`, a copy's length in hex): whether a
 /// piece of a copy of that length is not brought back from the card at all,
 /// to measure what its landing costs. Unsafe if the CPU reads that memory;
@@ -2999,6 +2995,10 @@ fn land_never(shadow: &crate::shadow::Shadow, lo: usize, hi: usize) -> bool {
     true
 }
 
+/// For one plan of copies in the card's memory, with [`relay`]: `flags`
+/// holds, for every piece of every range of the plan, the copy, the
+/// piece's number in the copy and whether the compare flagged it there (or
+/// did not run). The pieces to fetch, under whichever range, in order: all
 /// of them flagged under any. Two ranges of a plan may hold parts of the same
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
