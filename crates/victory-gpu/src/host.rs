@@ -2690,11 +2690,6 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
-    /// Per-shadow coalesced span `(copies_index, from, to)` in the current
-    /// uninterrupted segment (cleared on title writes and per-shadow on GPU
-    /// writes): lets `VICTORY_THIN` workers merge overlapping/adjacent
-    /// refreshes before the submitting thread ever walks `copies`.
-    refreshed_span: std::collections::HashMap<usize, (usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -2741,7 +2736,6 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
-        self.refreshed_span.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -6836,7 +6830,6 @@ impl HostList {
         deferred
             .copies
             .splice(at..at, found.into_iter().map(|(shadow, from, to)| Step::Refresh(shadow, from as usize, (to - from) as usize)));
-        deferred.refreshed_span.clear();
     }
 
     /// A new host list for one of the title's lists (`crate::list::detach`),
@@ -7611,33 +7604,11 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let deferred = &mut *deferred;
-        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-        let end = address.saturating_add(len);
-        if let Some(&mut (idx, ref mut from, ref mut to)) = deferred.refreshed_span.get_mut(&ptr)
-            && address <= *to
-            && end >= *from
-        {
-            if *from <= address && end <= *to {
-                return;
-            }
-            let new_from = (*from).min(address);
-            let new_to = (*to).max(end);
-            if let Some(Step::Refresh(_, a, l)) = deferred.copies.get_mut(idx) {
-                *a = new_from;
-                *l = new_to - new_from;
-                *from = new_from;
-                *to = new_to;
-                return;
-            }
-        }
-        let key = (ptr, address, len);
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
-            let idx = deferred.copies.len();
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
-            deferred.refreshed_span.insert(ptr, (idx, address, end));
         }
     }
 
@@ -7653,9 +7624,7 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
-        deferred.refreshed_span.remove(&ptr);
-        let key = (ptr, address, len);
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
