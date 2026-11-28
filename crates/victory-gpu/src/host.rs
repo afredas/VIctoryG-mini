@@ -8965,27 +8965,56 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
-            spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let journal = crate::watch::read_journal();
+            spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
+            drop(journal);
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::is_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
-            // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
-                due[i].refresh();
-                return;
-            };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+        let due_len = due.len();
+        let spans_len = spans.len();
+        // Textures first (longer pieces, 1 per worker claim), then buffer
+        // refreshes in 32-item chunks sharing one `JournalRead` and one
+        // `FLUSHES[2]` increment per chunk (never holding `JournalRead` across
+        // `Self::update`).
+        if due_len > 0 {
+            crate::shadow::wide_each(due_len, move |i| due[i].refresh());
+        }
+        crate::shadow::wide_chunks(spans_len, 32, move |range| {
+            if !many {
+                for i in range {
+                    let (shadow, from, to) = &spans[i];
+                    Self::update(shadow, *from, *to);
+                }
                 return;
             }
-            Self::update(shadow, *from, *to);
+            let mut need = [0usize; 32];
+            let mut n_need = 0usize;
+            let mut skipped = 0u64;
+            {
+                let journal = crate::watch::read_journal();
+                for i in range {
+                    let (shadow, from, to) = &spans[i];
+                    if shadow.nothing_new_with(&journal, *from, *to - *from) {
+                        skipped += 1;
+                    } else {
+                        need[n_need] = i;
+                        n_need += 1;
+                    }
+                }
+            }
+            if skipped > 0 {
+                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+            }
+            for &i in &need[..n_need] {
+                let (shadow, from, to) = &spans[i];
+                Self::update(shadow, *from, *to);
+            }
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9028,9 +9057,21 @@ impl Batch {
         }
         let started = std::time::Instant::now();
         let before = PREPARING[0].load(Ordering::Relaxed);
-        crate::shadow::wide_each(due.len(), move |i| {
-            let (shadow, from, to) = &due[i];
-            if !shadow.nothing_new(*from, *to - *from) {
+        crate::shadow::wide_chunks(due.len(), 32, move |range| {
+            let mut need = [0usize; 32];
+            let mut n_need = 0usize;
+            {
+                let journal = crate::watch::read_journal();
+                for i in range {
+                    let (shadow, from, to) = &due[i];
+                    if !shadow.nothing_new_with(&journal, *from, *to - *from) {
+                        need[n_need] = i;
+                        n_need += 1;
+                    }
+                }
+            }
+            for &i in &need[..n_need] {
+                let (shadow, from, to) = &due[i];
                 Self::update(shadow, *from, *to);
             }
         });
@@ -9108,13 +9149,15 @@ impl Batch {
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            let journal = crate::watch::read_journal();
+            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
+            drop(journal);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::is_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9134,15 +9177,41 @@ impl Batch {
             let before = PREPARING[0].load(Ordering::Relaxed);
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                // Chunked claiming: one `JournalRead` and one `FLUSHES[2]`
+                // increment per 32-item chunk instead of per item.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                let len = refreshes.len();
+                let check = len > FEW;
+                crate::shadow::wide_chunks(len, 32, move |range| {
+                    if !check {
+                        for i in range {
+                            let (shadow, from, to) = &refreshes[i];
+                            Self::update(shadow, *from, *to);
+                        }
                         return;
                     }
-                    Self::update(shadow, *from, *to);
+                    let mut need = [0usize; 32];
+                    let mut n_need = 0usize;
+                    let mut skipped = 0u64;
+                    {
+                        let journal = crate::watch::read_journal();
+                        for i in range {
+                            let (shadow, from, to) = &refreshes[i];
+                            if shadow.nothing_new_with(&journal, *from, *to - *from) {
+                                skipped += 1;
+                            } else {
+                                need[n_need] = i;
+                                n_need += 1;
+                            }
+                        }
+                    }
+                    if skipped > 0 {
+                        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                    }
+                    for &i in &need[..n_need] {
+                        let (shadow, from, to) = &refreshes[i];
+                        Self::update(shadow, *from, *to);
+                    }
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
