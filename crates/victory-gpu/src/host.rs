@@ -2968,6 +2968,37 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
 /// did not run). The pieces to fetch, under whichever range, in order: all
+/// Test only (`VICTORY_LAND_NEVER_LEN`, a copy's length in hex): whether a
+/// piece of a copy of that length is not brought back from the card at all,
+/// to measure what its landing costs. Unsafe if the CPU reads that memory;
+/// the bytes left out are counted for the log.
+fn land_never(shadow: &crate::shadow::Shadow, lo: usize, hi: usize) -> bool {
+    crate::probe::saw(shadow.span().0, shadow.span().1);
+    static LEN: OnceLock<Option<u64>> = OnceLock::new();
+    let len = *LEN.get_or_init(|| {
+        std::env::var("VICTORY_LAND_NEVER_LEN")
+            .ok()
+            .and_then(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+    });
+    // (The copy may be the view's length or rounded up to 64 KiB.)
+    if len.is_none_or(|len| !(len..=(len + 0xffff) & !0xffff).contains(&shadow.span().1)) {
+        return false;
+    }
+    static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let left = LEFT.fetch_add(hi.saturating_sub(lo) as u64, Ordering::Relaxed);
+    let now = now_ms();
+    if now >= TOLD.load(Ordering::Relaxed) + 5_000 {
+        TOLD.store(now, Ordering::Relaxed);
+        tracing::info!(
+            "VICTORY_LAND_NEVER_LEN: {} MB of a copy {:#x} long left on the card since the start (test only)",
+            left >> 20,
+            shadow.span().1
+        );
+    }
+    true
+}
+
 /// of them flagged under any. Two ranges of a plan may hold parts of the same
 /// 64 KiB piece; the compare hashes the whole piece for each and stores
 /// the hash, so the second of them may find it stored already and not
@@ -5119,6 +5150,9 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                        if land_never(&r.shadow, lo, hi) {
+                            continue;
+                        }
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
@@ -5496,6 +5530,9 @@ impl Host {
                     continue;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                if land_never(&r.shadow, lo, hi) {
+                    continue;
+                }
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
