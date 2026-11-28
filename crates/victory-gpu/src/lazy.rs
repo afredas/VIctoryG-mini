@@ -85,6 +85,8 @@ use std::sync::{Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
 
+pub(crate) mod fetch;
+
 /// The kernel's page: the unit pages are ahead in.
 pub(crate) const PAGE: usize = 4096;
 /// Copies that may be lazy at once.
@@ -157,6 +159,8 @@ struct Slot {
     end: AtomicUsize,
     /// Pages ahead.
     ahead: AtomicUsize,
+    /// Of those, pages the card alone holds ([`fetch`]).
+    card: AtomicUsize,
     state: RwLock<State>,
 }
 
@@ -172,6 +176,12 @@ struct State {
     /// A bit per page from `first` on: ahead. Set under the shared lock by
     /// the landing thread of the page's block, cleared alone.
     bits: Vec<AtomicU64>,
+    /// Of the pages ahead, those whose bytes the card alone holds: neither
+    /// title memory nor the CPU side has them ([`fetch`]). Set and cleared
+    /// as `bits` are.
+    cards: Vec<AtomicU64>,
+    /// With [`fetch`]: the copy's card side, and where it comes down.
+    side: Option<fetch::Side>,
     /// Why it is to land as before (read too much, or another copy holds
     /// some of its memory): it is let go by its next landing.
     off: Option<&'static str>,
@@ -180,11 +190,18 @@ struct State {
     window: (u64, u64),
 }
 
-const FREE: State = State { owner: 0, start: 0, end: 0, data: 0, first: 0, bits: Vec::new(), off: None, window: (0, 0) };
+const FREE: State =
+    State { owner: 0, start: 0, end: 0, data: 0, first: 0, bits: Vec::new(), cards: Vec::new(), side: None, off: None, window: (0, 0) };
 
 impl Slot {
     const fn new() -> Slot {
-        Slot { start: AtomicUsize::new(0), end: AtomicUsize::new(0), ahead: AtomicUsize::new(0), state: RwLock::new(FREE) }
+        Slot {
+            start: AtomicUsize::new(0),
+            end: AtomicUsize::new(0),
+            ahead: AtomicUsize::new(0),
+            card: AtomicUsize::new(0),
+            state: RwLock::new(FREE),
+        }
     }
 
     fn read(&self) -> Read<'_> {
@@ -233,6 +250,16 @@ impl State {
     fn clear(&self, i: usize) {
         self.bits[i / 64].fetch_and(!(1 << (i % 64)), Ordering::Relaxed);
     }
+    /// Whether page `i` (ahead) is the card's alone ([`fetch`]).
+    fn is_card(&self, i: usize) -> bool {
+        self.cards.get(i / 64).is_some_and(|w| w.load(Ordering::Relaxed) >> (i % 64) & 1 != 0)
+    }
+    fn set_card(&self, i: usize) {
+        self.cards[i / 64].fetch_or(1 << (i % 64), Ordering::Relaxed);
+    }
+    fn clear_card(&self, i: usize) {
+        self.cards[i / 64].fetch_and(!(1 << (i % 64)), Ordering::Relaxed);
+    }
     /// The bits of pages that meet `[at, end)`.
     fn indices(&self, at: usize, end: usize) -> std::ops::Range<usize> {
         let from = (at / PAGE).max(self.first) - self.first;
@@ -243,11 +270,15 @@ impl State {
 
 /// Since the last line: bytes landed into copies alone, faults on pages
 /// ahead, pages landed on demand; since the start: copies turned off.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 const LEFT: usize = 0;
 const FAULTS: usize = 1;
 const DEMANDED: usize = 2;
 const TURNED_OFF: usize = 3;
+/// Since the last line: bytes the card alone was left to hold, and fetches
+/// on demand ([`fetch`]).
+const NOT_FETCHED: usize = 4;
+const FETCHES: usize = 5;
 
 /// Milliseconds since the handler was installed.
 fn ms() -> u64 {
@@ -366,10 +397,13 @@ pub(crate) fn slot_for(id: u64, start: usize, len: usize, data: usize, allowed: 
             data,
             first,
             bits: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            cards: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            side: None,
             off: None,
             window: (0, 0),
         };
         slot.ahead.store(0, Ordering::Relaxed);
+        slot.card.store(0, Ordering::Relaxed);
         slot.start.store(start, Ordering::Release);
         slot.end.store(end, Ordering::Release);
     }
@@ -466,6 +500,54 @@ fn protect(at: usize, len: usize, protection: u32) -> bool {
     unsafe { VirtualProtect(at as *const _, len, protection, &mut old) != 0 }
 }
 
+/// Pages `first + k` of `kinds` that are [`Kind::New`] become ahead: marked
+/// (so that a fault on one meanwhile waits for the lock the caller holds,
+/// shared), made read-only (no write of the title's comes between the look
+/// and the page going inaccessible), looked at, and made inaccessible if
+/// title memory holds what `held(k)` (the copy's CPU side there) does;
+/// else they are [`Kind::Normal`] again, as they were.
+///
+/// # Safety
+/// `held(k)` is a page of the copy's CPU side for each page `New`.
+unsafe fn take_pages(slot: &Slot, s: &State, first: usize, kinds: &mut [Kind], held: impl Fn(usize) -> *const u8) {
+    let mut seen = [0u8; PAGE];
+    for (k0, k1) in runs_of(kinds, Kind::New) {
+        (k0..k1).for_each(|k| s.set(first + k - s.first));
+        // (Counted with the bits: a kernel call asks the count first.)
+        slot.ahead.fetch_add(k1 - k0, Ordering::Release);
+        if !protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_READONLY) {
+            (k0..k1).for_each(|k| s.clear(first + k - s.first));
+            slot.ahead.fetch_sub(k1 - k0, Ordering::Release);
+            kinds[k0..k1].fill(Kind::Normal);
+        }
+    }
+    for (k, kind) in kinds.iter_mut().enumerate() {
+        if *kind != Kind::New {
+            continue;
+        }
+        // SAFETY: a page of title memory, read-only now (a page that is not
+        // there fails the copy); ours; the caller's.
+        let same = unsafe {
+            crate::safecopy::copy(seen.as_mut_ptr(), ((first + k) * PAGE) as *const u8, PAGE)
+                && seen[..] == *std::slice::from_raw_parts(held(k), PAGE)
+        };
+        if !same {
+            *kind = Kind::Dropped;
+        }
+    }
+    for (k0, k1) in runs_of(kinds, Kind::New) {
+        if !protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_NOACCESS) {
+            kinds[k0..k1].fill(Kind::Dropped);
+        }
+    }
+    for (k0, k1) in runs_of(kinds, Kind::Dropped) {
+        protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_READWRITE);
+        (k0..k1).for_each(|k| s.clear(first + k - s.first));
+        slot.ahead.fetch_sub(k1 - k0, Ordering::Release);
+        kinds[k0..k1].fill(Kind::Normal);
+    }
+}
+
 impl Lander {
     /// One piece of [`crate::land::piece`]'s (the same arguments): the
     /// pages it may leave behind take the card's bytes into the copy alone
@@ -504,7 +586,6 @@ impl Lander {
         let kinds = &mut kinds[..count];
         // Offsets in the piece of page `k`'s part of it.
         let span = |k: usize| (((first + k) * PAGE).max(title) - title, ((first + k + 1) * PAGE).min(title + end) - title);
-        let mut seen = [0u8; PAGE];
         let mut left = 0u64;
         {
             let r = slot.read();
@@ -515,6 +596,11 @@ impl Lander {
             for (k, kind) in kinds.iter_mut().enumerate() {
                 let page = first + k;
                 let Some(i) = s.index(page) else { continue };
+                // (The card's alone, `fetch`: landed through a fault, as
+                // before; never here, where the rest of it is not.)
+                if s.is_card(i) {
+                    continue;
+                }
                 if s.is_ahead(i) {
                     *kind = Kind::Ahead;
                     continue;
@@ -526,45 +612,8 @@ impl Lander {
                     *kind = Kind::New;
                 }
             }
-            // Read-only first: no write of the title's comes between the
-            // look below and the page going inaccessible. Marked before, so
-            // that a fault on it meanwhile waits for this lock.
-            for (k0, k1) in runs_of(kinds, Kind::New) {
-                (k0..k1).for_each(|k| s.set(first + k - s.first));
-                // (Counted with the bits: a kernel call asks the count first.)
-                slot.ahead.fetch_add(k1 - k0, Ordering::Release);
-                if !protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_READONLY) {
-                    (k0..k1).for_each(|k| s.clear(first + k - s.first));
-                    slot.ahead.fetch_sub(k1 - k0, Ordering::Release);
-                    kinds[k0..k1].fill(Kind::Normal);
-                }
-            }
-            for (k, kind) in kinds.iter_mut().enumerate() {
-                if *kind != Kind::New {
-                    continue;
-                }
-                let a = span(k).0;
-                // SAFETY: a page of title memory, read-only now (a page that
-                // is not there fails the copy); ours; the caller's.
-                let same = unsafe {
-                    crate::safecopy::copy(seen.as_mut_ptr(), ((first + k) * PAGE) as *const u8, PAGE)
-                        && seen[..] == *std::slice::from_raw_parts(held.add(a), PAGE)
-                };
-                if !same {
-                    *kind = Kind::Dropped;
-                }
-            }
-            for (k0, k1) in runs_of(kinds, Kind::New) {
-                if !protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_NOACCESS) {
-                    kinds[k0..k1].fill(Kind::Dropped);
-                }
-            }
-            for (k0, k1) in runs_of(kinds, Kind::Dropped) {
-                protect((first + k0) * PAGE, (k1 - k0) * PAGE, PAGE_READWRITE);
-                (k0..k1).for_each(|k| s.clear(first + k - s.first));
-                slot.ahead.fetch_sub(k1 - k0, Ordering::Release);
-                kinds[k0..k1].fill(Kind::Normal);
-            }
+            // SAFETY: the caller's: `held` at the piece's pages.
+            unsafe { take_pages(slot, s, first, kinds, |k| held.add(span(k).0)) };
             for (k, &kind) in kinds.iter().enumerate() {
                 let (a, b) = span(k);
                 match kind {
@@ -660,6 +709,12 @@ fn land_ahead(slot: &Slot, s: &State, range: std::ops::Range<usize>, put: bool) 
             j += 1;
         }
         let (at, len) = ((s.first + i) * PAGE, (j - i) * PAGE);
+        // (The card's alone: fetched first, `fetch::now`; dropped with the
+        // memory, `put` false. Never else.)
+        if put && s.is_card(i) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::error!(at = format_args!("{at:#x}"), "lazy landing: a page the card alone holds landed unfetched"));
+        }
         // Memory that is gone has nothing to take; the bits go either way.
         if protect(at, len, PAGE_READWRITE) && put {
             // SAFETY: title memory made writable here; the copy's CPU side
@@ -667,7 +722,13 @@ fn land_ahead(slot: &Slot, s: &State, range: std::ops::Range<usize>, put: bool) 
             // copy (this thread is [`INSIDE`]: `crate::watch` takes it).
             unsafe { crate::safecopy::copy(at as *mut u8, (s.data + at - s.start) as *const u8, len) };
         }
-        (i..j).for_each(|k| s.clear(k));
+        for k in i..j {
+            if s.is_card(k) {
+                s.clear_card(k);
+                slot.card.fetch_sub(1, Ordering::Release);
+            }
+            s.clear(k);
+        }
         slot.ahead.fetch_sub(j - i, Ordering::Release);
         n += (j - i) as u64;
         i = j;
@@ -707,12 +768,19 @@ pub(crate) fn land_range(at: usize, len: usize) {
         if !slot.meets(at, end) || slot.ahead.load(Ordering::Acquire) == 0 {
             continue;
         }
-        let any = {
+        let (any, card, owner) = {
             let r = slot.read();
             let s = &*r.state;
-            s.owner != 0 && s.indices(at, end).any(|i| s.is_ahead(i))
+            let any = s.owner != 0 && s.indices(at, end).any(|i| s.is_ahead(i));
+            (any, any && s.indices(at, end).any(|i| s.is_card(i)), s.owner)
         };
         if !any {
+            continue;
+        }
+        if card {
+            // The card's alone: all of the copy comes down, and it is
+            // lazy no more.
+            fetch::now(slot_index(slot), owner);
             continue;
         }
         let mut w = slot.write();
@@ -742,6 +810,28 @@ fn let_go(slot: usize, id: u64, gone: (usize, usize)) -> bool {
     }
     let dropped = w.state.indices(gone.0, gone.1);
     land_ahead(slot_, &w.state, dropped, false);
+    if slot_.card.load(Ordering::Acquire) != 0 {
+        // What the card alone holds comes down first, by the thread for
+        // it, which lets the slot go then (see [`fetch`]; not with the lock
+        // held here, which it takes).
+        drop(w);
+        fetch::now(slot, id);
+        if gone.0 < gone.1 {
+            let _w = slot_.write();
+            if _w.state.owner == 0 {
+                slot_.start.store(0, Ordering::Release);
+                slot_.end.store(0, Ordering::Release);
+            }
+        }
+        // (Told of and counted there.)
+        return false;
+    }
+    let_go_locked(slot_, &mut w, gone);
+    true
+}
+
+/// [`let_go`] with the lock held, nothing the card alone holds left.
+fn let_go_locked(slot_: &Slot, w: &mut Write<'_>, gone: (usize, usize)) {
     let all = 0..w.state.bits.len() * 64;
     land_ahead(slot_, &w.state, all, true);
     if gone.0 < gone.1 {
@@ -750,7 +840,10 @@ fn let_go(slot: usize, id: u64, gone: (usize, usize)) -> bool {
     }
     *w.state = FREE;
     ACTIVE.fetch_sub(1, Ordering::AcqRel);
-    true
+}
+
+fn slot_index(slot: &Slot) -> usize {
+    SLOTS_.iter().position(|s| std::ptr::eq(s, slot)).unwrap_or(0)
 }
 
 /// Copy `id` is dropped: its pages ahead are landed and its slot let go.
@@ -872,8 +965,16 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
             // ours.
             return if writable(at) { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH };
         };
-        land_ahead(slot, s, i..i + 1, true);
         COUNTS[FAULTS].fetch_add(1, Ordering::Relaxed);
+        if s.is_card(i) {
+            // The card's alone: fetched by the thread for it, which lets the
+            // copy go (see [`fetch`]); waited for with no lock of ours held.
+            let owner = s.owner;
+            drop(w);
+            fetch::now(slot_index(slot), owner);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        land_ahead(slot, s, i..i + 1, true);
         demanded(s, 1);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -895,16 +996,25 @@ pub(crate) fn tell() {
     }
     let take = |i: usize| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames;
     let (left, faults, demanded) = (take(LEFT), take(FAULTS), take(DEMANDED));
+    let (unfetched, fetches) = (take(NOT_FETCHED), COUNTS[FETCHES].swap(0, Ordering::Relaxed));
     let ahead: usize = SLOTS_.iter().map(|s| s.ahead.load(Ordering::Relaxed)).sum();
+    let card: usize = SLOTS_.iter().map(|s| s.card.load(Ordering::Relaxed)).sum();
+    let mb = |bytes: f64| bytes / (1 << 20) as f64;
     tracing::info!(
         "lazy landing (VICTORY_LAZY_LAND=1): {} copies lazy, {:.1} MB a frame landed into them alone (not into title memory), \
-         {:.1} MB ahead now; per frame {:.1} faults on pages ahead, {:.1} pages landed on demand; {} copies turned off since the start",
+         {:.1} MB ahead now; per frame {:.1} faults on pages ahead, {:.1} pages landed on demand; {} copies turned off since the start; \
+         {:.1} MB a frame not fetched at all, {:.1} MB the card's alone now, {} fetches on demand since the last line \
+         (VICTORY_LAZY_FETCH={})",
         ACTIVE.load(Ordering::Relaxed),
-        left / (1 << 20) as f64,
-        (ahead * PAGE) as f64 / (1 << 20) as f64,
+        mb(left),
+        mb((ahead * PAGE) as f64),
         faults,
         demanded,
         COUNTS[TURNED_OFF].load(Ordering::Relaxed),
+        mb(unfetched),
+        mb((card * PAGE) as f64),
+        fetches,
+        u8::from(fetch::on()),
     );
 }
 
@@ -960,6 +1070,8 @@ mod tests {
             data: 0,
             first: 0x100,
             bits: (0..16).map(|_| AtomicU64::new(0)).collect(),
+            cards: (0..16).map(|_| AtomicU64::new(0)).collect(),
+            side: None,
             off: None,
             window: (0, 0),
         };

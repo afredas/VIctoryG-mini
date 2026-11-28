@@ -5125,6 +5125,8 @@ impl Host {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
+            let mut claimed: Vec<(usize, usize)> = Vec::new();
+            let mut claimed_by: Vec<(std::sync::Arc<crate::shadow::Shadow>, std::ops::Range<usize>)> = Vec::new();
             for &(plan, behind) in plans {
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
@@ -5153,7 +5155,19 @@ impl Host {
                         if land_never(&r.shadow, lo, hi) {
                             continue;
                         }
-                        if lo < hi && !seen.contains(&(copy, lo, hi)) {
+                        let piece = (copy, lo, hi);
+                        if lo >= hi || seen.contains(&piece) {
+                            continue;
+                        }
+                        // With `crate::lazy::fetch`: what the card is left to
+                        // hold alone is not fetched.
+                        let before = claimed.len();
+                        let parts = r.shadow.claim_card_only(lo, hi, &mut claimed);
+                        if claimed.len() > before {
+                            claimed_by.push((r.shadow.clone(), before..claimed.len()));
+                            seen.insert(piece);
+                        }
+                        for (lo, hi) in parts {
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -5165,13 +5179,23 @@ impl Host {
                             if upcheck::on() {
                                 upcheck::fetched(r.shadow.id(), lo);
                             }
-                            seen.insert((copy, lo, hi));
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
+                            seen.insert(piece);
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
+            }
+            if !claimed_by.is_empty() {
+                // Told as written to what else reads that memory, and the
+                // lazy copies as up to date with it (as a lazy landing).
+                let mut notes = land::Notes::default();
+                for (shadow, range) in &claimed_by {
+                    notes.ahead(&claimed[range.clone()], std::sync::Arc::as_ptr(shadow));
+                }
+                notes.flush();
+                crate::lazy::tell();
             }
         }
         if land::on() {
