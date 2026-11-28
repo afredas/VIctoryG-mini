@@ -6145,4 +6145,27 @@ mod record_hash_tests {
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
     }
+
+    /// The release chain of a dropped draw, without the diagnostics feature:
+    /// the counting sites' own `note_drop_reason` (the one every
+    /// `DROPPED.fetch_add` calls) reads the gate, takes the pipeline's reason
+    /// (a null pipeline is refused by name without touching a real one) and
+    /// the notes map hands the reason back, emptied by the taking.
+    #[test]
+    fn a_dropped_draw_is_counted_by_reason_without_the_diagnostics_feature() {
+        use super::note_drop_reason;
+        let _held = crate::pipeline::REASONS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::pipeline::set_drop_notes(true);
+        note_drop_reason(0, "no host pipeline");
+        assert_eq!(
+            crate::pipeline::take_drop_reasons(),
+            vec![("no pipeline set", 1)]
+        );
+        assert!(crate::pipeline::take_drop_reasons().is_empty());
+        // Off, nothing is counted: the release without the flag stays as it
+        // was.
+        crate::pipeline::set_drop_notes(false);
+        note_drop_reason(0, "no host pipeline");
+        assert!(crate::pipeline::take_drop_reasons().is_empty());
+    }
 }

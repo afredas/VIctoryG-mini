@@ -477,9 +477,34 @@ pub(crate) fn take_left_out() -> u64 {
 /// line a frame; it changes no translation, so it is no part of the shader
 /// cache's keys (`shader_cache`).
 #[cfg(windows)]
+static NOTES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+static NOTES_READ: OnceLock<()> = OnceLock::new();
+
+#[cfg(windows)]
 pub(crate) fn drop_notes() -> bool {
-    static NOTES: OnceLock<bool> = OnceLock::new();
-    *NOTES.get_or_init(|| std::env::var_os("VICTORY_DROP_NOTES").is_some_and(|v| v == "1"))
+    NOTES_READ.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_DROP_NOTES").is_some_and(|v| v == "1");
+        NOTES_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+        // Said once, so a game log tells at once that the run carries the
+        // notes. Without this line the flag died before the first drop (the
+        // start's clearing keeps only the `KEPT` names) or the exe is older
+        // than this counter.
+        if on {
+            tracing::info!("drop notes on (VICTORY_DROP_NOTES=1)");
+        }
+    });
+    NOTES_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets the gate for a test; the release reads it once from the environment.
+#[cfg(all(windows, test))]
+pub(crate) fn set_drop_notes(on: bool) {
+    // The release reads the environment once; a test spends that read and
+    // holds the gate itself.
+    let _ = NOTES_READ.get_or_init(|| ());
+    NOTES_ON.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Draws and dispatches dropped since the last [`take_drop_reasons`], by
@@ -518,6 +543,11 @@ pub(crate) fn host_drop_reason(this: This) -> Option<&'static str> {
     }
     make::drop_reason(&pipeline(this).host)
 }
+
+/// Holds the [`REASONS`] map for one test at a time: the tests of the drop
+/// notes share it, and they run at once.
+#[cfg(all(test, windows))]
+pub(crate) static REASONS_TEST: Mutex<()> = Mutex::new(());
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
@@ -972,6 +1002,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn drop_reasons_are_counted_most_first_and_taken() {
+        let _held = REASONS_TEST.lock().unwrap_or_else(|e| e.into_inner());
         note_drop_reason("the host pipeline is still being made");
         note_drop_reason("the host refused the pipeline");
         note_drop_reason("the host pipeline is still being made");
