@@ -580,66 +580,93 @@ pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> Stri
     h.finalize().to_hex()[..32].to_owned()
 }
 
+mod outcomes;
+pub(crate) use outcomes::Stage;
+
+static TOTALS: Mutex<[outcomes::Totals; 3]> = Mutex::new([const { outcomes::Totals {
+    bypass: 0, loaded: 0, load_refused: 0, created: 0, create_refused: 0, stored: 0,
+    store_refused: 0, load_ns: 0, create_ns: 0, store_ns: 0,
+} }; 3]);
+
+fn report_outcomes(now: bool) {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if !now && last.is_some_and(|t| t.elapsed().as_secs() < 20) { return; }
+    *last = Some(std::time::Instant::now());
+    let totals = *TOTALS.lock().unwrap_or_else(|e| e.into_inner());
+    drop(last);
+    for stage in [Stage::Graphics, Stage::Compute, Stage::Mesh] {
+        let t = totals[stage as usize];
+        let attempts = t.bypass + t.loaded + t.load_refused;
+        if attempts > 0 {
+            tracing::info!(?stage, attempts, bypass = t.bypass, loaded = t.loaded, load_refused = t.load_refused,
+                created = t.created, create_refused = t.create_refused, stored = t.stored, store_refused = t.store_refused,
+                load_ns = t.load_ns, create_ns = t.create_ns, store_ns = t.store_ns, "completed host PSO requests (cumulative)");
+        }
+    }
+}
+
 /// The pipeline named `name`: loaded from the library by `load` if it is
 /// there with the same description, else made by `create` and stored.
 pub(crate) fn pipeline(
+    stage: Stage,
     name: &str,
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
-    let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
-        MADE.fetch_add(1, Ordering::Relaxed);
-        return create();
-    };
+    let library = library().filter(|_| !STATIC_SAMPLERS.get());
     let began = std::time::Instant::now();
-    let loaded = {
-        let _all = one_call();
-        let _one = same_name(name);
-        let _call = call("load", name);
-        load(&library.library, PCWSTR(wide.as_ptr()))
-    };
-    // The load read the library's file (see `trim`).
-    LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
-    TRIMMED.store(false, Ordering::Relaxed);
-    let refused = match loaded {
-        Ok(pso) => {
-            LOADED.fetch_add(1, Ordering::Relaxed);
+    let (result, counts) = outcomes::resolve(
+        library,
+        |library| {
+            let loaded = {
+                let _all = one_call();
+                let _one = same_name(name);
+                let _call = call("load", name);
+                load(&library.library, PCWSTR(wide.as_ptr()))
+            };
+            LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+            TRIMMED.store(false, Ordering::Relaxed);
+            if loaded.is_ok() {
+                crate::host::trail(|| {
+                    let label = LABEL.with(|l| l.borrow().clone());
+                    format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+                });
+            }
+            loaded
+        },
+        |refused| {
+            let Some(refused) = refused else { return create() };
+            // No library lock is held during compilation.
+            let pso = { let _call = call("make", name); create()? };
             crate::host::trail(|| {
                 let label = LABEL.with(|l| l.borrow().clone());
-                format!("pipeline library: loaded {label} in {:.1} ms", began.elapsed().as_secs_f64() * 1e3)
+                format!("pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
+                    began.elapsed().as_secs_f64() * 1e3)
             });
-            return Ok(pso);
-        }
-        Err(e) => e,
-    };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let _call = call("make", name);
-        create()?
-    };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
-    });
-    let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(pso)
+            Ok(pso)
+        },
+        |library, pso| {
+            let _all = one_call();
+            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+            let _call = call("store", name);
+            // SAFETY: the name and the pipeline live through the call.
+            let stored = unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) }.is_ok();
+            if stored { library.added.fetch_add(1, Ordering::Relaxed); }
+            stored
+        },
+    );
+    MADE.fetch_add(counts.created, Ordering::Relaxed);
+    LOADED.fetch_add(counts.loaded, Ordering::Relaxed);
+    TOTALS.lock().unwrap_or_else(|e| e.into_inner())[stage as usize].add(counts);
+    result
 }
 
 /// Writes the library and the early list if pipelines were added since the
 /// last save and `SAVE_EVERY` has passed (or `now`).
 pub(crate) fn save(now: bool) {
+    report_outcomes(now);
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
@@ -872,6 +899,7 @@ mod tests {
         {
             let _guard = with_static_samplers(true);
             let made = pipeline(
+                Stage::Graphics,
                 "with static samplers",
                 |_, _| {
                     looked.set(true);
