@@ -162,10 +162,10 @@ unsafe extern "system" fn on_fault(info: *mut windows_sys::Win32::System::Diagno
 /// Whether `code` lies in our copy routines in assembly: within 4 KiB past
 /// `victory_safe_copy`, which they follow.
 fn is_safecopy(code: usize) -> bool {
-    unsafe extern "C" {
-        fn victory_safe_copy();
+    unsafe extern "system" {
+        fn victory_safe_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
     }
-    let at = victory_safe_copy as usize;
+    let at = victory_safe_copy as *const () as usize;
     code >= at && code < at + 4096
 }
 
