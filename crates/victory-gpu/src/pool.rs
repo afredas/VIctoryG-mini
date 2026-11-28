@@ -199,6 +199,8 @@ struct Block<B> {
 struct Pool<B> {
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
+    /// Sum of the free ranges in retained blocks. Resting and reserved pieces stay charged.
+    free_bytes: u64,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
     /// The empty blocks it was last told to keep, and the most it keeps.
@@ -209,7 +211,7 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), free_bytes: 0, resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -278,6 +280,7 @@ impl<B: Clone> Pool<B> {
         let block = self.blocks[i].as_mut()?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
+        self.free_bytes -= len;
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
     }
 
@@ -300,6 +303,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
+        self.free_bytes += BLOCK;
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
         i
     }
@@ -322,6 +326,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                self.free_bytes += piece.len;
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -335,12 +340,14 @@ impl<B: Clone> Pool<B> {
                     spare += 1;
                     if spare > most {
                         *block = None;
+                        self.free_bytes -= BLOCK;
                     }
                 }
             }
         }
     }
 
+    #[cfg(any(test, feature = "diagnostics"))]
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
@@ -401,10 +408,10 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 /// Bytes of the pieces textures hold now.
 static HELD: AtomicU64 = AtomicU64::new(0);
 
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Free bytes available for placement in the texture blocks. Returned pieces
+/// stay out of the budget credit until reclaim makes their ranges reusable.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    lock(&TEXTURES).free_bytes
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -918,6 +925,30 @@ mod tests {
         let c = pool.census();
         assert_eq!((c.resting, c.free, c.ranges, c.largest, c.wide), (0, BLOCK / 2, 1, BLOCK / 2, BLOCK / 2));
         assert_eq!(c.full, [0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn budget_room_tracks_free_ranges_through_release_reuse_and_trim() {
+        let mut pool = Pool::new(2);
+        let (first, ..) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (second, ..) = pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
+        assert_eq!(pool.free_bytes, 0);
+        pool.give(first, 0);
+        pool.reclaim(REST - 1, 2, false);
+        assert_eq!(pool.free_bytes, 0);
+        assert!(pool.take(1, 1, REST - 1, || None).is_none());
+
+        pool.reclaim(REST, 2, false);
+        assert_eq!(pool.free_bytes, BLOCK / 2);
+        let (reused, ..) = pool.take(BLOCK / 2, 1, REST, || None).unwrap();
+        assert_eq!(reused, first);
+        assert_eq!(pool.free_bytes, 0);
+        pool.give(reused, REST);
+        pool.give(second, REST);
+        pool.reclaim(2 * REST, 2, true);
+        assert_eq!(pool.free_bytes, BLOCK);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.free_bytes, 0);
     }
 
     #[test]
