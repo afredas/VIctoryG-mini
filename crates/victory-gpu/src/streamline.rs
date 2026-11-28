@@ -1830,7 +1830,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.num_frames_to_generate = generated;
         FG_TIMES.store(generated + 1, Relaxed);
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
-        options.num_back_buffers = 2;
+        options.num_back_buffers = crate::host::swap_buffers();
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
