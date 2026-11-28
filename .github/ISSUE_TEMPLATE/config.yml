@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions, ideas and findings
+    url: https://github.com/trustno1-coder/VIctory-NVIDIA/discussions
+    about: Everything that is not a bug in a run belongs in Discussions.

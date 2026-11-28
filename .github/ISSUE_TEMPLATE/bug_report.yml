@@ -1,0 +1,64 @@
+name: Bug report
+description: Something went wrong in a run
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please attach **both** logs from the run that went wrong. Without them we
+        can only guess. Paste `%LOCALAPPDATA%` into the address bar of File
+        Explorer to get there, then drag the files onto the fields below.
+
+        1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
+           `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
+           `victory-nvidia-<date>-<time>.log` (from the script launcher). The
+           window shows its path at the start, on the line `Log: ...`.
+        2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`,
+           and, if there is one from that run, the newest
+           `victory-<date>-<time>-<number>.crash.log` in
+           `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you saw, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      placeholder: RTX 5070
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows version
+      options:
+        - Windows 10
+        - Windows 11
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Release
+      description: The version you ran, e.g. v2026.11.27.6.
+      placeholder: v2026.11.27.6
+    validations:
+      required: true
+  - type: textarea
+    id: play-log
+    attributes:
+      label: Play log
+      description: Drag the newest log from `%LOCALAPPDATA%\victory\logs\` onto this field.
+    validations:
+      required: true
+  - type: textarea
+    id: crash-log
+    attributes:
+      label: Crash log
+      description: Drag `crashes.log` and any matching `.crash.log` here. Leave empty if there is none from this run.
+    validations:
+      required: false
