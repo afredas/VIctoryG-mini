@@ -10,7 +10,7 @@
 //! 64 KiB page while avoiding both full-range snapshots and single-lock
 //! contention across flights.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use victory_shader::emit::{DIRTY_WORDS, MEMORY_PAGES};
@@ -27,6 +27,12 @@ pub(crate) const PIECE: usize = 64 << 10;
 /// Byte size of one `SLOT_DIRTY` bitmap (`65,536` dwords = `256 KiB`).
 pub(crate) const DIRTY_BYTES: usize = DIRTY_WORDS as usize * 4;
 
+/// Number of `256 KiB` `DirtySlot`s sub-allocated per `16 MiB` slab.
+pub(crate) const SLAB_SLOTS: usize = 64;
+pub(crate) const SLAB_BYTES: usize = SLAB_SLOTS * DIRTY_BYTES;
+/// Maximum `16 MiB` slabs (`1,024` total slots; slot 0 of slab 0 is the permanent overflow sink).
+pub(crate) const MAX_SLABS: usize = 16;
+
 static ZERO_PIECE: [u8; PIECE] = [0; PIECE];
 
 /// Tracked ranges checked under `VICTORY_DIRTY_CHECK=1`, and any missed 64 KiB pieces.
@@ -35,11 +41,21 @@ pub(crate) static MISSED_PIECES: AtomicU64 = AtomicU64::new(0);
 /// Declared bytes whose CPU `find_all` scan was skipped via `SLOT_DIRTY`, and pieces merged.
 pub(crate) static TRACKED_SKIPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static DIRTY_PIECES_MERGED: AtomicU64 = AtomicU64::new(0);
+/// Number of `16 MiB` slabs allocated and non-blocking `MAX_SLABS` sink fallbacks.
+pub(crate) static SLABS_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SLAB_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
 
+static TEST_ON_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static TEST_CHECK_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+static TEST_MAX_SLABS: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether `SLOT_DIRTY` dirty-bitmap tracking is active (`VICTORY_DIRTY_BITMAP`, on by default).
+/// Whether `SLOT_DIRTY` dirty-bitmap tracking is active (`VICTORY_DIRTY_BITMAP=1`; off by default).
 pub(crate) fn on() -> bool {
+    match TEST_ON_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     victory_shader::emit::dirty_bitmap()
 }
 
@@ -55,6 +71,16 @@ pub(crate) fn check() -> bool {
 }
 
 #[cfg(test)]
+fn set_on_for_test(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    TEST_ON_OVERRIDE.store(code, Ordering::Relaxed);
+}
+
+#[cfg(test)]
 fn set_check_for_test(on: Option<bool>) {
     let code = match on {
         None => 0,
@@ -64,14 +90,14 @@ fn set_check_for_test(on: Option<bool>) {
     TEST_CHECK_OVERRIDE.store(code, Ordering::Relaxed);
 }
 
-/// A 256 KiB CPU-mapped UAV buffer (`u251`) bound per `HostList`.
+/// A `256 KiB` CPU-mapped UAV slice (`u251`) sub-allocated from a `16 MiB` slab.
 pub(crate) struct DirtySlot {
-    _buffer: ID3D12Resource,
+    _slab: Arc<ID3D12Resource>,
     data: *mut u32,
     gpu: u64,
 }
 
-// SAFETY: D3D12 resource is free-threaded; `data` points to its persistent mapping,
+// SAFETY: D3D12 resource is free-threaded; `data` points to its persistent `256 KiB` slice,
 // written by the GPU during execution and read/cleared on the CPU only after fences complete.
 unsafe impl Send for DirtySlot {}
 // SAFETY: Read-only word loads after fence completion; zeroing runs on unique `Arc` ownership.
@@ -100,38 +126,99 @@ impl DirtySlot {
     }
 }
 
-static POOL: Mutex<Vec<DirtySlot>> = Mutex::new(Vec::new());
-const POOL_MAX: usize = 128;
-
-/// Takes a zeroed 256 KiB `DirtySlot` from the pool, or creates one.
-pub(crate) fn acquire() -> Option<Arc<DirtySlot>> {
-    if let Some(slot) = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-        return Some(Arc::new(slot));
-    }
-    let host = crate::host::host()?;
-    let (buffer, data) = host.shared_buffer_now(DIRTY_BYTES as u64)?;
-    // SAFETY: `shared_buffer_now` maps `DIRTY_BYTES` bytes; zero once at creation.
-    let gpu = unsafe {
-        std::ptr::write_bytes(data, 0, DIRTY_BYTES);
-        buffer.GetGPUVirtualAddress()
-    };
-    Some(Arc::new(DirtySlot {
-        _buffer: buffer,
-        data: data.cast::<u32>(),
-        gpu,
-    }))
+#[derive(Default)]
+struct SlabPool {
+    free: Vec<DirtySlot>,
+    slabs: usize,
+    sink_gpu: Option<u64>,
 }
 
-/// Zeroes and recycles `slot` once the last holder (`HostList` or `Flight`) drops it.
+static POOL: Mutex<SlabPool> = Mutex::new(SlabPool {
+    free: Vec::new(),
+    slabs: 0,
+    sink_gpu: None,
+});
+
+fn max_slabs() -> usize {
+    let cap = TEST_MAX_SLABS.load(Ordering::Relaxed);
+    if cap == 0 { MAX_SLABS } else { cap }
+}
+
+fn alloc_slab(pool: &mut SlabPool) -> bool {
+    if pool.slabs >= max_slabs() {
+        return false;
+    }
+    let Some(host) = crate::host::host() else {
+        return false;
+    };
+    let Some((buffer, data)) = host.shared_buffer_now(SLAB_BYTES as u64) else {
+        return false;
+    };
+    // SAFETY: `shared_buffer_now` maps `SLAB_BYTES` (`16 MiB`); zero once at slab creation.
+    let base_gpu = unsafe {
+        std::ptr::write_bytes(data, 0, SLAB_BYTES);
+        buffer.GetGPUVirtualAddress()
+    };
+    let slab = Arc::new(buffer);
+    let first_slot = if pool.slabs == 0 {
+        // Reserve slot 0 of slab 0 permanently as the non-blocking write-only overflow sink.
+        pool.sink_gpu = Some(base_gpu);
+        1
+    } else {
+        0
+    };
+    pool.slabs += 1;
+    SLABS_ALLOCATED.fetch_add(1, Ordering::Relaxed);
+    pool.free.reserve(SLAB_SLOTS - first_slot);
+    for idx in (first_slot..SLAB_SLOTS).rev() {
+        // SAFETY: `idx * DIRTY_BYTES < SLAB_BYTES` within the persistent mapping.
+        let slot_data = unsafe { data.add(idx * DIRTY_BYTES).cast::<u32>() };
+        pool.free.push(DirtySlot {
+            _slab: slab.clone(),
+            data: slot_data,
+            gpu: base_gpu + (idx * DIRTY_BYTES) as u64,
+        });
+    }
+    true
+}
+
+/// Takes a zeroed `256 KiB` `DirtySlot` from the `16 MiB` slab freelist, or returns
+/// `None` without blocking if all `MAX_SLABS` slabs are simultaneously active.
+pub(crate) fn acquire() -> Option<Arc<DirtySlot>> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = pool.free.pop() {
+        return Some(Arc::new(slot));
+    }
+    if alloc_slab(&mut pool)
+        && let Some(slot) = pool.free.pop()
+    {
+        return Some(Arc::new(slot));
+    }
+    SLAB_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+/// Write-only `256 KiB` dummy UAV address (slot 0 of slab 0) bound when `acquire()` overflows.
+pub(crate) fn sink_gpu() -> Option<u64> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.sink_gpu.is_none() && pool.slabs == 0 {
+        let _ = alloc_slab(&mut pool);
+    }
+    pool.sink_gpu
+}
+
+/// Zeroes and recycles `slot` back to the slab freelist (never dropping slab slots).
 pub(crate) fn release(slot: Arc<DirtySlot>) {
     let Ok(mut slot) = Arc::try_unwrap(slot) else {
         return;
     };
     slot.clear_nonzero();
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    if pool.len() < POOL_MAX {
-        pool.push(slot);
-    }
+    POOL.lock().unwrap_or_else(|e| e.into_inner()).free.push(slot);
+}
+
+#[cfg(test)]
+pub(crate) fn slabs_allocated() -> u64 {
+    SLABS_ALLOCATED.load(Ordering::Relaxed)
 }
 
 /// Extracts `(offset, bytes)` 64 KiB pieces within `[from, to)` of a `Shadow` starting
@@ -539,9 +626,25 @@ fn last_diff(a: &[u8], b: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::time::Instant;
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    struct DirtyTestGuard;
+    impl DirtyTestGuard {
+        fn enable() -> Self {
+            set_on_for_test(Some(true));
+            Self
+        }
+    }
+    impl Drop for DirtyTestGuard {
+        fn drop(&mut self) {
+            set_on_for_test(None);
+            set_check_for_test(None);
+            TEST_MAX_SLABS.store(0, Ordering::Relaxed);
+        }
+    }
     use victory_shader::Container;
     use victory_shader::emit::{
         HostShader, SLOT_DIRTY, USER_VIEW_ADDRESS, emit, set_dirty_bitmap_for_test,
@@ -655,6 +758,11 @@ mod tests {
     /// page while landing GPU-changed dwords across multiple submissions.
     #[test]
     fn dirty_before_preserves_concurrent_cpu_writes_in_same_page() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os("VICTORY_DIRTY_BITMAP").is_none() {
+            assert!(!super::on(), "VICTORY_DIRTY_BITMAP must default to off when unset");
+        }
+        let _dirty = DirtyTestGuard::enable();
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -980,6 +1088,7 @@ mod tests {
     #[test]
     fn gpu_overlapping_subviews_and_dirty_check_zero_missed_pieces() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _dirty = DirtyTestGuard::enable();
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -1099,6 +1208,7 @@ mod tests {
     #[test]
     fn mixed_tracked_and_untracked_and_relay_land_dirty() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _dirty = DirtyTestGuard::enable();
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -1193,6 +1303,7 @@ mod tests {
     #[test]
     fn bench_174mb_non_carded_shadow_dirty_bitmap_vs_before() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _dirty = DirtyTestGuard::enable();
         let Some(host) = crate::host::host() else {
             return;
         };
@@ -1303,6 +1414,193 @@ mod tests {
             "SLOT_DIRTY bitmap ({dirty_med:.3} ms) should beat 174 MiB CPU snapshot+diff ({before_med:.3} ms)"
         );
 
+        // SAFETY: `title_ptr` is no longer referenced.
+        unsafe { free_title(title_ptr) };
+    }
+
+    /// Simulates live gameplay's ~632 live `HostList`s (`512` un-reset in `BURY` /
+    /// `list::IDLE` plus `16`-list submission batches across `40` submissions = `640`
+    /// list executions), verifying `take_dirty_slot()` recycles slots immediately on
+    /// landing so **only 1 `16 MiB` slab** is ever allocated (zero `shared_buffer_now`
+    /// stalls after the first batch), and verifying non-blocking `sink_gpu()` fallback
+    /// when all slots of the slab cap are simultaneously held open.
+    #[test]
+    fn six_hundred_fifty_live_lists_recycle_slots_on_landing_without_stalls() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _dirty = DirtyTestGuard::enable();
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let cs = BenchCs::compile(host, true);
+        assert!(cs.dirty_tracked);
+
+        let len = 4 << 20; // 4 MiB non-carded Shadow
+        let title_ptr = alloc_title(len);
+        // SAFETY: `title_ptr` owns `len` committed bytes.
+        let title = unsafe { std::slice::from_raw_parts_mut(title_ptr, len) };
+        let shadow = make_non_carded_shadow(host, title_ptr, len);
+        let (vh, sh) = make_test_heaps(host, &shadow, &[(0, (len / 4) as u32)]);
+        let heaps = [Some(vh.clone()), Some(sh.clone())];
+        let start = title_ptr as u64;
+
+        // Allocate 650 live `HostList`s upfront (exceeding live gameplay's ~632 lists).
+        const LIVE_LISTS: usize = 650;
+        const BURY_BACKLOG: usize = 512;
+        const BATCH_LISTS: usize = 16;
+        const SUBMISSIONS: usize = 40;
+        let lists: Vec<_> = (0..LIVE_LISTS)
+            .map(|_| host.new_list().expect("new_list"))
+            .collect();
+        let mut free_idx: VecDeque<usize> = (0..LIVE_LISTS).collect();
+        let mut bury_queue: VecDeque<usize> = VecDeque::with_capacity(BURY_BACKLOG + BATCH_LISTS);
+
+        let mut slabs_after_first = 0u64;
+        let t_loop = Instant::now();
+        for sub in 0..SUBMISSIONS {
+            let mut batch_ids = Vec::with_capacity(BATCH_LISTS);
+            for slot_in_batch in 0..BATCH_LISTS {
+                let id = free_idx.pop_front().expect("free list");
+                let list = &lists[id];
+                list.keep(&vh);
+                list.keep(&sh);
+                if sub == 0 && slot_in_batch == 0 {
+                    shadow.refresh(list, start, len as u64);
+                }
+                shadow.gpu_writes_dirty(list, start, len as u64, true);
+                let byte_off = ((sub * BATCH_LISTS + slot_in_batch) * 256) as u32;
+                let tag = 0x6000_0000u32 + (sub as u32) * 0x100 + slot_in_batch as u32;
+                cs.record(list, &heaps, 0, start, byte_off, tag, 1);
+                list.close();
+                batch_ids.push(id);
+            }
+
+            let refs: Vec<&_> = batch_ids.iter().map(|&id| &lists[id]).collect();
+            host.execute(&refs);
+
+            if sub == 0 {
+                slabs_after_first = slabs_allocated();
+                assert_eq!(
+                    slabs_after_first, 1,
+                    "one 16 MiB slab (63 usable slots) must cover the entire session"
+                );
+            } else {
+                assert_eq!(
+                    slabs_allocated(),
+                    slabs_after_first,
+                    "submission {sub}: zero new slabs may be allocated while {BURY_BACKLOG} lists sit un-reset"
+                );
+            }
+
+            // Keep up to `BURY_BACKLOG` (512) submitted `HostList`s un-reset!
+            bury_queue.extend(batch_ids);
+            while bury_queue.len() > BURY_BACKLOG {
+                let old = bury_queue.pop_front().unwrap();
+                lists[old].reset();
+                free_idx.push_back(old);
+            }
+        }
+        let elapsed_ms = t_loop.elapsed().as_secs_f64() * 1e3;
+
+        // Verify every single one of the 640 list executions landed its exact tag in title memory!
+        for sub in 0..SUBMISSIONS {
+            for slot_in_batch in 0..BATCH_LISTS {
+                let byte_off = (sub * BATCH_LISTS + slot_in_batch) * 256;
+                let want = 0x6000_0000u32 + (sub as u32) * 0x100 + slot_in_batch as u32;
+                let got = u32::from_le_bytes(title[byte_off..byte_off + 4].try_into().unwrap());
+                assert_eq!(got, want, "mismatch at sub {sub} list {slot_in_batch}");
+            }
+        }
+
+        // When `VICTORY_LATE_WAIT` / `VICTORY_RELAY` is active (`host::late()`),
+        // also exercise the asynchronous `Flight` (`execute_own` + `settle_now` /
+        // `relay_land`) landing path while `bury_queue` holds 512 un-reset `HostList`s!
+        if crate::host::late() {
+            for wave in 0..10usize {
+                let mut flight_ids = Vec::with_capacity(8);
+                for f in 0..8usize {
+                    let id = free_idx.pop_front().expect("free list for flight");
+                    let list = &lists[id];
+                    list.keep(&vh);
+                    list.keep(&sh);
+                    shadow.gpu_writes_dirty(list, start, len as u64, true);
+                    let byte_off = (0x10_0000 + (wave * 8 + f) * 256) as u32;
+                    let tag = 0x6800_0000u32 + (wave as u32) * 0x100 + f as u32;
+                    cs.record(list, &heaps, 0, start, byte_off, tag, 1);
+                    list.close();
+                    let _ = host.execute_own(list);
+                    flight_ids.push(id);
+                }
+                crate::host::settle_now(0);
+                assert_eq!(
+                    slabs_allocated(),
+                    1,
+                    "async Flight wave {wave}: slots must recycle on Flight landing without waiting for HostList::reset()"
+                );
+                bury_queue.extend(flight_ids);
+                while bury_queue.len() > BURY_BACKLOG {
+                    let old = bury_queue.pop_front().unwrap();
+                    lists[old].reset();
+                    free_idx.push_back(old);
+                }
+            }
+            for wave in 0..10usize {
+                for f in 0..8usize {
+                    let byte_off = 0x10_0000 + (wave * 8 + f) * 256;
+                    let want = 0x6800_0000u32 + (wave as u32) * 0x100 + f as u32;
+                    let got = u32::from_le_bytes(title[byte_off..byte_off + 4].try_into().unwrap());
+                    assert_eq!(got, want, "async Flight mismatch at wave {wave} flight {f}");
+                }
+            }
+        }
+
+        // Reset remaining buried lists so all 63 slots of Slab 0 are free, then test slab cap overflow!
+        while let Some(old) = bury_queue.pop_front() {
+            lists[old].reset();
+            free_idx.push_back(old);
+        }
+
+        // Cap slabs at 1 (`63` usable slots in Slab 0) and record `64` open lists simultaneously:
+        // the 64th list overflows non-blockingly to `sink_gpu()` + `Shadow::before`, dropping 0 draws!
+        TEST_MAX_SLABS.store(1, Ordering::Relaxed);
+        let overflows_before = SLAB_OVERFLOWS.load(Ordering::Relaxed);
+        let mut open_64 = Vec::with_capacity(SLAB_SLOTS);
+        for k in 0..SLAB_SLOTS {
+            let id = free_idx.pop_front().unwrap();
+            let list = &lists[id];
+            list.keep(&vh);
+            list.keep(&sh);
+            shadow.gpu_writes_dirty(list, start, len as u64, true);
+            let off = (0x20_0000 + k * 256) as u32;
+            cs.record(list, &heaps, 0, start, off, 0x7700_0000 + k as u32, 1);
+            list.close();
+            open_64.push(id);
+        }
+        assert_eq!(
+            SLAB_OVERFLOWS.load(Ordering::Relaxed),
+            overflows_before + 1,
+            "64th simultaneous open list on 63-slot Slab 0 must take non-blocking sink fallback"
+        );
+        assert!(lists[*open_64.last().unwrap()].dirty_untracked());
+        let refs_64: Vec<&_> = open_64.iter().map(|&id| &lists[id]).collect();
+        host.execute(&refs_64);
+        for (k, id) in open_64.into_iter().enumerate() {
+            lists[id].reset();
+            let off = 0x20_0000 + k * 256;
+            let got = u32::from_le_bytes(title[off..off + 4].try_into().unwrap());
+            assert_eq!(got, 0x7700_0000 + k as u32, "overflowed list {k} must still land via Shadow::before");
+        }
+        assert_eq!(slabs_allocated(), 1, "still only 1 slab allocated after overflow test");
+
+        println!(
+            "650 live HostLists stress test ({SUBMISSIONS} batches x {BATCH_LISTS} lists = {} executions, {BURY_BACKLOG} un-reset backlog): \
+             {elapsed_ms:.2} ms total ({:.3} ms/batch), slabs_allocated = {}",
+            SUBMISSIONS * BATCH_LISTS,
+            elapsed_ms / SUBMISSIONS as f64,
+            slabs_allocated()
+        );
+
+        drop(lists);
+        drop(shadow);
         // SAFETY: `title_ptr` is no longer referenced.
         unsafe { free_title(title_ptr) };
     }

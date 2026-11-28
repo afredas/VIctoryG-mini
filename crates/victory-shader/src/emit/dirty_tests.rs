@@ -196,7 +196,7 @@ fn overlapping_subviews_and_page_word_boundaries_set_exact_dirty_bits() {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
 
-    let shader = compile_cs(&native);
+    let shader = with_dirty_bitmap(true, || compile_cs(&native));
     assert!(shader.dirty_tracked, "static table UAV stores must be dirty_tracked");
     assert!(shader.root_uavs.contains(&SLOT_DIRTY));
 
@@ -340,7 +340,7 @@ fn narrow_byte_short_and_buffer_atomics_set_exact_dirty_pages() {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
 
-    let shader = compile_cs(&native);
+    let shader = with_dirty_bitmap(true, || compile_cs(&native));
     assert!(shader.dirty_tracked);
 
     // UAV base at 0x2000_FF00 (512 bytes = 128 dwords, spanning 0x2000_FF00..0x2001_0100).
@@ -453,7 +453,7 @@ fn root_uav_subtracts_view_bias_for_exact_page_boundaries() {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
 
-    let shader = compile_cs(&native);
+    let shader = with_dirty_bitmap(true, || compile_cs(&native));
     assert!(shader.dirty_tracked);
     assert_eq!(shader.root_uavs, vec![0, SLOT_DIRTY]);
 
@@ -555,7 +555,7 @@ fn global_stores_and_atomics_mark_writable_pages_only() {
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
 
-    let shader = compile_cs(&native);
+    let shader = with_dirty_bitmap(true, || compile_cs(&native));
     assert!(shader.dirty_tracked);
     assert!(shader.root_srvs.contains(&SLOT_MEMORY));
     assert!(shader.root_uavs.contains(&SLOT_FAULTS));
@@ -700,7 +700,7 @@ fn root_budget_overflow_and_dynamic_uav_degrade_cleanly_to_untracked() {
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let tight_shader = compile_cs(&tight);
+    let tight_shader = with_dirty_bitmap(true, || compile_cs(&tight));
     assert!(!tight_shader.dirty_tracked, "64-dword root budget overflow must set dirty_tracked=false");
     assert!(!tight_shader.root_uavs.contains(&SLOT_DIRTY));
     for (label, warp) in [("hardware", false), ("warp", true)] {
@@ -751,11 +751,17 @@ fn root_budget_overflow_and_dynamic_uav_degrade_cleanly_to_untracked() {
         }),
         code: dyn_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let dyn_shader = compile_cs(&dyn_prog);
+    let dyn_shader = with_dirty_bitmap(true, || compile_cs(&dyn_prog));
     assert!(!dyn_shader.dirty_tracked, "bindless heap UAV store must fall back to dirty_tracked=false");
     assert!(!dyn_shader.root_uavs.contains(&SLOT_DIRTY));
 
-    // 3. `VICTORY_DIRTY_BITMAP=0` (`with_dirty_bitmap(false, ...)`).
+    // 3. Default unset (`VICTORY_DIRTY_BITMAP` off by default) and explicit `false`.
+    if std::env::var_os("VICTORY_DIRTY_BITMAP").is_none() {
+        assert!(
+            !super::dirty_bitmap(),
+            "VICTORY_DIRTY_BITMAP must default to false when unset"
+        );
+    }
     let simple_words = [
         s_mov_b32(1, 0x80),
         0xF408_0100,
@@ -793,6 +799,14 @@ fn root_budget_overflow_and_dynamic_uav_degrade_cleanly_to_untracked() {
         }),
         code: simple_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
+    if std::env::var_os("VICTORY_DIRTY_BITMAP").is_none() {
+        let default_shader = compile_cs(&simple_prog);
+        assert!(!default_shader.dirty_tracked);
+        assert!(!default_shader.root_uavs.contains(&SLOT_DIRTY));
+    }
+    let enabled = with_dirty_bitmap(true, || compile_cs(&simple_prog));
+    assert!(enabled.dirty_tracked);
+    assert!(enabled.root_uavs.contains(&SLOT_DIRTY));
     let disabled = with_dirty_bitmap(false, || compile_cs(&simple_prog));
     assert!(!disabled.dirty_tracked);
     assert!(!disabled.root_uavs.contains(&SLOT_DIRTY));

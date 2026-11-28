@@ -81,7 +81,6 @@ fn build() -> [u8; 32] {
             "VICTORY_THREAD_TICKET",
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
-            "VICTORY_DIRTY_BITMAP",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -98,6 +97,14 @@ fn build() -> [u8; 32] {
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
+            bytes.push(0);
+        }
+        // Likewise for the opt-in GPU 64 KiB dirty-page bitmap (`VICTORY_DIRTY_BITMAP=1`).
+        if victory_shader::emit::dirty_bitmap() {
+            tracing::info!(
+                "VICTORY_DIRTY_BITMAP=1: shader buffer writes are tracked in a 64 KiB dirty-page bitmap (u251)"
+            );
+            bytes.extend_from_slice(b"VICTORY_DIRTY_BITMAP=1");
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.

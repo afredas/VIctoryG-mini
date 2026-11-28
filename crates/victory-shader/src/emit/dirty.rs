@@ -14,7 +14,7 @@ use super::super::shader::{
 use super::{Attr, Bin, Cast, HwStage, Lower, Lowered, ResourceType, RootType, Source, Tag, V, Why, pred};
 
 /// Whether shader lowering emits `u<SLOT_DIRTY>` dirty-page updates
-/// (`VICTORY_DIRTY_BITMAP`, enabled by default; `=0` disables).
+/// (`VICTORY_DIRTY_BITMAP=1`; off by default).
 pub fn dirty_bitmap() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_DIRTY_BITMAP.get() {
@@ -24,7 +24,7 @@ pub fn dirty_bitmap() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_BITMAP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_BITMAP").is_some_and(|v| v == "1"))
 }
 
 thread_local! {
