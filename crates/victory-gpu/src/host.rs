@@ -10144,6 +10144,21 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            // VICTORY_DROP_NOTES=1: what the dropped draws and dispatches
+            // were waiting for, refused by or kept out of.
+            if crate::pipeline::drop_notes() {
+                let reasons = crate::pipeline::take_drop_reasons();
+                if !reasons.is_empty() {
+                    let reasons: Vec<String> = reasons
+                        .iter()
+                        .map(|(why, n)| format!("{:.0} {why}", *n as f64 / frames))
+                        .collect();
+                    tracing::info!(
+                        "dropped without a host pipeline a frame, by reason: {}",
+                        reasons.join(", ")
+                    );
+                }
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);

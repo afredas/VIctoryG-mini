@@ -135,6 +135,7 @@ const KEPT: &[&str] = &[
     "VICTORY_STREAMLINE_DIR",
     "VICTORY_FIDELITYFX_DIR",
     "VICTORY_LOG",
+    "VICTORY_DROP_NOTES",
 ];
 
 const FG_TYPES: [&str; 3] = ["auto", "dlss", "fsr"];
@@ -323,6 +324,9 @@ fn settings(o: &Play, menu: &[(String, String)], streamline: Option<&Path>) -> (
 
     let mut s: BTreeMap<String, String> = SETTINGS.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
     let mut set = |k: &str, v: &str| drop(s.insert(k.to_owned(), v.to_owned()));
+    // VICTORY_DROP_NOTES=1: the dropped draws' reasons. Read from the file like every
+    // other switch, so the launcher's settings file is the one way it is set.
+    set("VICTORY_DROP_NOTES", if saved("VICTORY_DROP_NOTES").is_some_and(|v| v == "1") { "1" } else { "0" });
     if !series_s {
         match res {
             "1440" => set("VICTORY_NATIVE_1440P", "1"),
