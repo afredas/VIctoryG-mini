@@ -105,6 +105,8 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `crate::lazy`: 0 not known yet, 1 not lazy, else its slot + 2.
+    lazy: AtomicUsize,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2881,6 +2883,12 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // What it holds ahead of title memory goes there while the CPU
+        // side is still mapped.
+        if let Some(slot) = self.lazy.get_mut().checked_sub(2) {
+            crate::lazy::release(slot, self.id);
+        }
+        crate::lazy::copy_gone(self.id, self.start as usize);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -3367,6 +3375,12 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
+        let id = {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        };
+        // Copies of the same memory: none of them is lazy (`crate::lazy`).
+        crate::lazy::copy_made(id, start as usize, len as usize);
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
@@ -3388,16 +3402,14 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
-            id: {
-                static NEXT: AtomicU64 = AtomicU64::new(1);
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            },
+            id,
             card: None,
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            lazy: AtomicUsize::new(0),
         }
     }
 
@@ -4401,6 +4413,14 @@ impl Shadow {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        // (Given what is not ahead by `take`; asked again all the same: a
+        // page ahead is never read back, whatever its landing bit says.)
+        if let Some(runs) = self.lazy_runs(from, to) {
+            for (a, b) in runs {
+                self.take_landed(a, b);
+            }
+            return to - from;
+        }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
@@ -4455,9 +4475,31 @@ impl Shadow {
         to - from
     }
 
+    /// Of title memory `[from, to)`, the runs that are not ahead of it in
+    /// this copy (`crate::lazy`: the copy holds the truth there, title
+    /// memory is older and not to be read); `None` if none is.
+    fn lazy_runs(&self, from: usize, to: usize) -> Option<Vec<(usize, usize)>> {
+        let slot = self.lazy.load(Ordering::Acquire).checked_sub(2)?;
+        crate::lazy::not_ahead(slot, self.id, from, to)
+    }
+
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
-    /// `known`: the copy held it before ([`send_changed`]).
+    /// `known`: the copy held it before ([`send_changed`]). Pages ahead of
+    /// title memory (`crate::lazy`) are left out: neither read nor sent, and
+    /// so never compared as a landing's echo ([`Shadow::take_landed`] is
+    /// given what is left).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        if let Some(runs) = self.lazy_runs(from, to) {
+            for (a, b) in runs {
+                self.take_now(a, b, known);
+            }
+            return to - from;
+        }
+        self.take_now(from, to, known)
+    }
+
+    /// [`Shadow::take`] of what is not ahead.
+    fn take_now(&self, from: usize, to: usize, known: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -4505,8 +4547,24 @@ impl Shadow {
         to - from
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// but for pages ahead of it (`crate::lazy`).
     fn copy(&self, from: usize, to: usize) -> usize {
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (from.max(start), to.min(end));
+        if from < to
+            && let Some(runs) = self.lazy_runs(from, to)
+        {
+            for (a, b) in runs {
+                self.copy_now(a, b);
+            }
+            return to - from;
+        }
+        self.copy_now(from, to)
+    }
+
+    /// [`Shadow::copy`] of what is not ahead.
+    fn copy_now(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -4931,12 +4989,20 @@ impl Shadow {
             skip
         };
         let mut put = 0;
+        let lazy = self.lazy_lander();
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let mut parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            if let Some(lazy) = &lazy {
+                // The pages that may stay behind take the card's bytes into
+                // the CPU's side alone; the rest lands below, with the
+                // lazy copy's lock let go again.
+                // SAFETY: as below.
+                parts = unsafe { lazy.land(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts) };
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
@@ -4950,7 +5016,45 @@ impl Shadow {
             }
             put += merged;
         }
+        if lazy.is_some() {
+            crate::lazy::tell();
+        }
         put
+    }
+
+    /// With `crate::lazy`: what lands this copy's pieces lazily, while it
+    /// may (decided at its first landing).
+    fn lazy_lander(&self) -> Option<crate::lazy::Lander> {
+        let mut state = self.lazy.load(Ordering::Acquire);
+        if state == 0 {
+            // Asked again a second later if not now (another copy holds some
+            // of its memory, say).
+            static ASKED: Mutex<Option<(u64, std::time::Instant)>> = Mutex::new(None);
+            if ASKED.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|(id, at)| id == self.id && at.elapsed().as_secs() < 1) {
+                return None;
+            }
+            // Private title memory the CPU may not touch, landed through the
+            // CPU's side of a copy in the card's memory (`crate::lazy`).
+            let allowed = self.card.is_some() && self.place.is_none() && !self.window && !self.mapped;
+            let next = match crate::lazy::slot_for(self.id, self.start as usize, self.len as usize, self.data as usize, allowed) {
+                crate::lazy::Lazy::Slot(slot) => slot + 2,
+                crate::lazy::Lazy::Never => 1,
+                crate::lazy::Lazy::NotNow => {
+                    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some((self.id, std::time::Instant::now()));
+                    return None;
+                }
+            };
+            // (Two jobs may ask at once: they are given the same slot.)
+            let _ = self.lazy.compare_exchange(0, next, Ordering::AcqRel, Ordering::Acquire);
+            state = self.lazy.load(Ordering::Acquire);
+        }
+        let slot = state.checked_sub(2)?;
+        let lander = crate::lazy::lander(slot, self.id);
+        if lander.is_none() {
+            // Let go (read too often, or its memory gone): as before now.
+            self.lazy.store(1, Ordering::Release);
+        }
+        lander
     }
 
     /// [`Shadow::relay_merge`] of a piece `[at, at + n)` (within one 64 KiB
@@ -5187,6 +5291,272 @@ mod land_tests {
             let last = writer.join().expect("nothing undone");
             assert!((1..LEN / 4).step_by(4 * 331).all(|i| dword(i).load(Ordering::Relaxed) == last));
         });
+    }
+}
+
+#[cfg(test)]
+mod lazy_tests {
+    use super::{PIECE, Shadow};
+    use crate::lazy::PAGE;
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Memory as mem;
+
+    const LEN: usize = 1 << 20;
+
+    /// Private memory registered as an `XMemAllocDefault` block, a copy in
+    /// the card's memory of its `LEN` bytes from 64 KiB on (CPU side as
+    /// title memory: `pattern`), and the block's start.
+    fn lazy_copy(pattern: u8) -> (std::sync::Arc<Shadow>, usize) {
+        assert!(crate::lazy::on());
+        // SAFETY: plain allocations of our own.
+        let (block, data) = unsafe {
+            (
+                mem::VirtualAlloc(std::ptr::null(), LEN + 2 * PIECE, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize,
+                mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) as usize,
+            )
+        };
+        assert!(block != 0 && data != 0);
+        // (Other tests' copies are never dropped: those of memory that was
+        // where this is now.)
+        crate::lazy::forget_copies(block, block + LEN + 2 * PIECE);
+        crate::lazy::title_memory_private(block, LEN + 2 * PIECE);
+        let title = block + PIECE;
+        for i in 0..LEN {
+            // SAFETY: inside the two allocations.
+            unsafe {
+                ((title + i) as *mut u8).write((i as u8).wrapping_mul(pattern));
+                ((data + i) as *mut u8).write((i as u8).wrapping_mul(pattern));
+            }
+        }
+        (Shadow::unbacked(title as u64, data as *mut u8, LEN as u64, true), block)
+    }
+
+    fn protection(at: usize) -> u32 {
+        // SAFETY: plain data filled in by the query.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a valid out pointer of the right size.
+        unsafe { mem::VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        info.Protect
+    }
+
+    fn land(shadow: &Shadow, now: &[u8], blocks: std::ops::Range<usize>) {
+        let pieces: Vec<(usize, usize, usize)> =
+            blocks.map(|b| (b * PIECE, (b + 1) * PIECE, now.as_ptr() as usize + b * PIECE)).collect();
+        let mut notes = crate::land::Notes::default();
+        // SAFETY: the fetched bytes are `now`'s.
+        unsafe { shadow.land_card(&pieces, 0, &mut notes) };
+        notes.flush();
+    }
+
+    fn held(shadow: &Shadow) -> &[u8] {
+        // SAFETY: the copy's CPU side, `LEN` bytes.
+        unsafe { std::slice::from_raw_parts(shadow.data, LEN) }
+    }
+
+    fn ahead(shadow: &Shadow) -> usize {
+        let start = shadow.start as usize;
+        shadow.lazy_runs(start, start + LEN).map_or(0, |runs| LEN - runs.iter().map(|r| r.1 - r.0).sum::<usize>())
+    }
+
+    /// A landing leaves title memory as it was where the copy may hold the
+    /// card's bytes ahead of it; the title's read of such a page, and ours,
+    /// fault and see the card's bytes; a refresh does not read them; a page
+    /// the title wrote since the copy took it lands as before; a copy read
+    /// too often lands as before from then on, all of it put into title
+    /// memory first.
+    #[test]
+    fn a_lazy_landing_is_put_in_title_memory_when_the_cpu_reads_it() {
+        let (shadow, block) = lazy_copy(3);
+        let title = shadow.start as usize;
+        // The title wrote a byte of page 40 that the copy has not taken.
+        // SAFETY: inside the allocation.
+        unsafe { ((title + 40 * PAGE + 5) as *mut u8).write(0xEE) };
+        let mut now = held(&shadow).to_vec();
+        for (i, byte) in now.iter_mut().enumerate() {
+            if i % 512 == 7 {
+                *byte ^= 0x5A;
+            }
+        }
+        let before: Vec<u8> = held(&shadow).to_vec();
+        land(&shadow, &now, 0..LEN / PIECE);
+        assert!(shadow.lazy.load(Ordering::Relaxed) >= 2, "the copy is lazy");
+        assert_eq!(held(&shadow), &now[..], "the CPU's side holds the card's bytes");
+        // Page 40 landed as before: the title's byte and the card's.
+        let page40 = |i: usize| {
+            // SAFETY: inside the allocation, read-write.
+            unsafe { ((title + 40 * PAGE + i) as *const u8).read_volatile() }
+        };
+        assert_eq!(protection(title + 40 * PAGE), mem::PAGE_READWRITE);
+        assert_eq!(page40(5), 0xEE);
+        assert_eq!(page40(7), now[40 * PAGE + 7]);
+        assert_eq!(ahead(&shadow), LEN - PAGE, "every other page is ahead");
+        assert_eq!(protection(title), mem::PAGE_NOACCESS);
+
+        // A refresh of all of it reads no page ahead (and takes page 40,
+        // which then goes up).
+        shadow.copy(title, title + LEN);
+        assert_eq!(ahead(&shadow), LEN - PAGE);
+        assert_eq!(held(&shadow)[..40 * PAGE], now[..40 * PAGE]);
+        shadow.take_dirty();
+
+        // A second landing: into the copy alone, page 40 too now.
+        for byte in now.iter_mut().step_by(1000) {
+            *byte = byte.wrapping_add(1);
+        }
+        land(&shadow, &now, 0..LEN / PIECE);
+        assert_eq!(ahead(&shadow), LEN);
+        assert_eq!(held(&shadow), &now[..]);
+
+        // The title's read: the card's bytes, the page read-write again.
+        // SAFETY: inside the allocation; the fault is taken by the lazy copy.
+        let read = unsafe { ((title + 3 * PAGE + 1000) as *const u8).read_volatile() };
+        assert_eq!(read, now[3 * PAGE + 1000]);
+        assert_eq!(protection(title + 3 * PAGE), mem::PAGE_READWRITE);
+        // SAFETY: as above.
+        let page = unsafe { std::slice::from_raw_parts((title + 3 * PAGE) as *const u8, PAGE) };
+        assert_eq!(page, &now[3 * PAGE..4 * PAGE]);
+        // A write lands the page first, then goes in.
+        // SAFETY: as above.
+        unsafe { ((title + 9 * PAGE + 4) as *mut u8).write_volatile(0x11) };
+        // SAFETY: as above.
+        let page = unsafe { std::slice::from_raw_parts((title + 9 * PAGE) as *const u8, PAGE) };
+        assert_eq!(page[4], 0x11);
+        assert_eq!(page[..4], now[9 * PAGE..9 * PAGE + 4]);
+        assert_eq!(page[5..], now[9 * PAGE + 5..10 * PAGE]);
+        // Ours: a copy that faults, and a read asked through the kernel's way.
+        let mut got = vec![0u8; 2 * PAGE];
+        assert!(crate::host::read_into((title + 20 * PAGE + 100) as *const u8, &mut got));
+        assert_eq!(got, now[20 * PAGE + 100..22 * PAGE + 100]);
+        // Pages 3, 9, 20, 21 and 22 landed.
+        assert_eq!(ahead(&shadow), LEN - 5 * PAGE);
+        assert_ne!(before, now);
+
+        // Read too often: 64 more pages in this second turn it off.
+        for p in 50..130 {
+            // SAFETY: as above.
+            let read = unsafe { ((title + p * PAGE) as *const u8).read_volatile() };
+            assert_eq!(read, now[p * PAGE]);
+        }
+        land(&shadow, &now, 0..1);
+        assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1, "lands as before");
+        assert_eq!(ahead(&shadow), 0);
+        // SAFETY: inside the allocation, all of it read-write now.
+        let all = unsafe { std::slice::from_raw_parts(title as *const u8, LEN) };
+        for p in 0..LEN / PAGE {
+            assert_eq!(protection(title + p * PAGE), mem::PAGE_READWRITE, "page {p}");
+            if p != 9 && p != 40 {
+                assert_eq!(all[p * PAGE..(p + 1) * PAGE], now[p * PAGE..(p + 1) * PAGE], "page {p}");
+            }
+        }
+        crate::lazy::freed(block, 0);
+        // (Kept: its pages were noted as landed, which another test's memory
+        // at the same addresses would be taken for, `watch::landed_lately`.)
+        let _ = block;
+    }
+
+    /// Landings on the landing threads, blocks of one lazy copy at once,
+    /// while another thread reads pages of it (each fault waits for the
+    /// landing of its page, never for ever): what is read is never older
+    /// than the last landing done, and each landing done is all there. (No
+    /// refresh meanwhile: a refresh never takes ranges being landed.)
+    #[test]
+    fn lazy_landings_and_reads_on_several_threads() {
+        let (shadow, block) = lazy_copy(7);
+        let title = shadow.start as usize;
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let done = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut seed = 0x9e37_79b9u64;
+                while !stop.load(Ordering::Relaxed) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let at = title + (seed as usize % (LEN / 8)) * 8;
+                    let landed = done.load(Ordering::Acquire);
+                    // SAFETY: inside the allocation; a fault is the lazy
+                    // copy's.
+                    let round = unsafe { (at as *const u32).read_volatile() };
+                    assert!(round >= landed, "{round} read after landing {landed} at {at:#x}");
+                    // (Few enough a second to stay lazy.)
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            });
+            // (Stops the reader on a panic too: the scope waits for it.)
+            struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
+            let mut now = vec![0u8; LEN];
+            for round in 1..120u32 {
+                for word in now.chunks_exact_mut(4) {
+                    word.copy_from_slice(&round.to_le_bytes());
+                }
+                let at = now.as_ptr() as usize;
+                crate::land::each(LEN / PIECE, &|b| {
+                    let mut notes = crate::land::Notes::default();
+                    let (lo, hi) = (b * PIECE, (b + 1) * PIECE);
+                    // SAFETY: the fetched bytes are `now`'s; each block once.
+                    unsafe { shadow.land_card(&[(lo, hi, at + lo)], 0, &mut notes) };
+                    notes.flush();
+                });
+                done.store(round, Ordering::Release);
+                if round < 60 {
+                    assert!(shadow.lazy.load(Ordering::Relaxed) >= 2, "lazy still at landing {round}");
+                }
+                // A page every other round in the first half (lazy all
+                // along), seven a round in the second (read too often then:
+                // as before).
+                let pages: Vec<usize> = match round {
+                    60.. => (round as usize % 37..LEN / PAGE).step_by(37).collect(),
+                    _ if round % 2 == 0 => vec![round as usize * 13 % (LEN / PAGE)],
+                    _ => Vec::new(),
+                };
+                for p in pages {
+                    // SAFETY: as above.
+                    let got = unsafe { ((title + p * PAGE + 4 * (round as usize % 1024)) as *const u32).read_volatile() };
+                    assert_eq!(got, round, "page {p} after landing {round}");
+                }
+                std::thread::sleep(std::time::Duration::from_millis(if round < 60 { 8 } else { 1 }));
+            }
+            assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1, "read too often in the end");
+            stop.store(true, Ordering::Relaxed);
+        });
+        crate::lazy::freed(block, 0);
+        // (Kept: its pages were noted as landed, which another test's memory
+        // at the same addresses would be taken for, `watch::landed_lately`.)
+        let _ = block;
+    }
+
+    /// Memory freed under a lazy copy keeps no page of ours inaccessible,
+    /// and the copy is lazy no more.
+    #[test]
+    fn freed_memory_keeps_no_page_ahead() {
+        let (shadow, block) = lazy_copy(5);
+        let title = shadow.start as usize;
+        let mut now = held(&shadow).to_vec();
+        now.iter_mut().step_by(300).for_each(|b| *b ^= 0xFF);
+        land(&shadow, &now, 0..4);
+        assert_eq!(ahead(&shadow), 4 * PIECE);
+        assert_eq!(protection(title + PAGE), mem::PAGE_NOACCESS);
+        crate::title_memory_freed(block, 0);
+        assert_eq!(ahead(&shadow), 0);
+        for p in 0..4 * PIECE / PAGE {
+            assert_eq!(protection(title + p * PAGE), mem::PAGE_READWRITE, "page {p}");
+        }
+        // Lands as before: into title memory.
+        now.iter_mut().step_by(301).for_each(|b| *b ^= 0x0F);
+        land(&shadow, &now, 0..1);
+        assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1);
+        // SAFETY: inside the allocation.
+        let page = unsafe { std::slice::from_raw_parts(title as *const u8, PIECE) };
+        assert!(page.iter().zip(&now).enumerate().all(|(i, (a, b))| i % 301 != 0 || a == b));
+        // (Kept: its pages were noted as landed, which another test's memory
+        // at the same addresses would be taken for, `watch::landed_lately`.)
+        let _ = block;
     }
 }
 

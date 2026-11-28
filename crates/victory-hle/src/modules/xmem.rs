@@ -418,6 +418,10 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         unsafe { alloc(layout) }
     } else {
         victory_gpu::title_memory_allocated(reservation as usize, layout.size());
+        // Private memory no other address shows: copies of it may hold what
+        // shaders wrote ahead of it (`VICTORY_LAZY_LAND`). Forgotten by
+        // `title_memory_freed` in [`XMemFreeDefault`].
+        victory_gpu::title_memory_private(reservation as usize, layout.size());
         reservation.cast()
     };
     if block.is_null() {

@@ -9356,6 +9356,10 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // Pages a lazy copy holds ahead of title memory (`crate::lazy`) would
+    // fault into its handler, but a read that fails elsewhere is looked at
+    // again by asking Windows, which takes them for pages not there.
+    crate::lazy::land_range(src as usize, len);
     // Views the runtime keeps in its books alone (`VICTORY_SOFT_VIEWS`) are
     // read from their pages, and stay as they are: no view of the host's is
     // made for our reading. What lies between them is read as before.
@@ -9430,6 +9434,8 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     crate::watch::materialize(dst as usize, len);
+    // (The kernel's write would fail on a page ahead: `crate::lazy`.)
+    crate::lazy::land_range(dst as usize, len);
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {

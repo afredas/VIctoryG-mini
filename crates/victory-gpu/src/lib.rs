@@ -57,6 +57,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod lazy;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -136,10 +138,12 @@ pub fn frames_begun() -> u64 {
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
+pub use lazy::title_memory_private;
+#[cfg(windows)]
 pub use shadow::title_memory_write_combined;
 #[cfg(windows)]
 pub use watch::{
-    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed, title_memory_made_real,
-    title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting, title_memory_unmapping,
-    title_memory_written, use_lazy_views, use_soft_views, writing as kernel_will_write,
+    SoftViews, kernel_will_write, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_freed,
+    title_memory_made_real, title_memory_reading, title_memory_remapped, title_memory_remapping, title_memory_splitting,
+    title_memory_unmapping, title_memory_written, use_lazy_views, use_soft_views,
 };
