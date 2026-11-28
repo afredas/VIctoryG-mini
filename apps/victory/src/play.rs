@@ -712,6 +712,11 @@ fn fetch_d3d12(to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether we run under Wine (Proton).
+fn on_wine() -> bool {
+    victory_hle::modules::xmem::on_wine()
+}
+
 /// `victory get-d3d12`.
 pub(crate) fn get_d3d12() -> Result<()> {
     fetch_d3d12(&d3d12_dir()?)
@@ -734,7 +739,11 @@ fn check_shader_model() -> Result<()> {
     let Some(found) = shader_model() else { return Ok(()) };
     let to = d3d12_dir()?;
     let had = to.join("D3D12Core.dll").is_file();
-    let windows_10 = !had && crate::windows_build().is_some_and(|build| build < 22000);
+    // Under Wine (Proton) Direct3D 12 is vkd3d-proton, not Windows 10's own, whatever
+    // build Wine reports: it takes the root signatures, and Microsoft's runtime is no use
+    // there. (Asking held a start in a sandbox with nobody at its console.)
+    let windows_10 =
+        !had && !on_wine() && crate::windows_build().is_some_and(|build| build < 22000);
     if found >= needed && !windows_10 {
         return Ok(());
     }
