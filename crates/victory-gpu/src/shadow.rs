@@ -5087,7 +5087,9 @@ impl Shadow {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut avoid: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            sent.near(0, lo, hi, &mut avoid);
+            // (Sends a merged fetch ran behind the card has had: the copy
+            // keeps their notes until it sends again, maybe never.)
+            sent.near(RELAY_FETCHED.load(Ordering::Acquire), lo, hi, &mut avoid);
             avoid.into_iter().map(|(a, b)| (start + a, start + b)).collect()
         };
         // SAFETY: the CPU side's mapping holds `[lo, hi)` (checked above);
@@ -5720,19 +5722,24 @@ mod lazy_tests {
         }
         // Not to be left out: a block with title bytes still to go up.
         shadow.card.as_ref().unwrap().dirty.lock().unwrap().push((3 * PIECE + 100, 3 * PIECE + 200));
+        // Nor one with bytes sent after the fetches merged so far; one with
+        // bytes sent before them is (the copy keeps the note of its first
+        // send, all of it, until it sends again).
+        crate::shadow::relay_fetched(1);
+        *shadow.card.as_ref().unwrap().sent.lock().unwrap() = super::SentRuns::of(&[(0, LEN, 1), (3 * PIECE + PAGE + 8, 3 * PIECE + PAGE + 16, 1 << 40)]);
         let mut claimed = Vec::new();
         let mut fetched = Vec::new();
         for b in 0..4 {
             fetched.extend(shadow.claim_card_only(b * PIECE, (b + 1) * PIECE, &mut claimed));
         }
-        assert_eq!(claimed.iter().map(|c| c.1).sum::<usize>(), 3 * PIECE + PIECE - PAGE, "{claimed:x?}");
-        assert_eq!(fetched, vec![(3 * PIECE, 3 * PIECE + PAGE)], "the page with bytes to go up is fetched");
+        assert_eq!(claimed.iter().map(|c| c.1).sum::<usize>(), 3 * PIECE + PIECE - 2 * PAGE, "{claimed:x?}");
+        assert_eq!(fetched, vec![(3 * PIECE, 3 * PIECE + 2 * PAGE)], "the pages with bytes the card may not have are fetched");
         let mut notes = crate::land::Notes::default();
         notes.ahead(&claimed, std::sync::Arc::as_ptr(&shadow));
         notes.flush();
         assert_eq!(protection(title), mem::PAGE_NOACCESS);
         // Nothing of it goes up: the CPU side is stale there.
-        assert_eq!(shadow.without_cards(vec![(0, LEN)]), vec![(3 * PIECE, 3 * PIECE + PAGE), (4 * PIECE, LEN)]);
+        assert_eq!(shadow.without_cards(vec![(0, LEN)]), vec![(3 * PIECE, 3 * PIECE + 2 * PAGE), (4 * PIECE, LEN)]);
         assert_eq!(shadow.without_cards(vec![(PIECE - 8, PIECE + 8), (5 * PIECE, 5 * PIECE + 1)]), vec![(5 * PIECE, 5 * PIECE + 1)]);
         assert_eq!(held(&shadow)[..3 * PIECE], (0..3 * PIECE).map(|i| (i as u8).wrapping_mul(11)).collect::<Vec<_>>()[..]);
         // The title reads: everything the card alone held comes down.

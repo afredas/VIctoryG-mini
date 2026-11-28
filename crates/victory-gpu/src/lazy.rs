@@ -997,6 +997,7 @@ pub(crate) fn tell() {
     let take = |i: usize| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames;
     let (left, faults, demanded) = (take(LEFT), take(FAULTS), take(DEMANDED));
     let (unfetched, fetches) = (take(NOT_FETCHED), COUNTS[FETCHES].swap(0, Ordering::Relaxed));
+    let refused: Vec<f64> = fetch::REFUSED.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let ahead: usize = SLOTS_.iter().map(|s| s.ahead.load(Ordering::Relaxed)).sum();
     let card: usize = SLOTS_.iter().map(|s| s.card.load(Ordering::Relaxed)).sum();
     let mb = |bytes: f64| bytes / (1 << 20) as f64;
@@ -1004,7 +1005,8 @@ pub(crate) fn tell() {
         "lazy landing (VICTORY_LAZY_LAND=1): {} copies lazy, {:.1} MB a frame landed into them alone (not into title memory), \
          {:.1} MB ahead now; per frame {:.1} faults on pages ahead, {:.1} pages landed on demand; {} copies turned off since the start; \
          {:.1} MB a frame not fetched at all, {:.1} MB the card's alone now, {} fetches on demand since the last line \
-         (VICTORY_LAZY_FETCH={})",
+         (VICTORY_LAZY_FETCH={}); pages fetched all the same per frame: {:.0} the copy could leave none, {:.0} not whole in \
+         the piece, {:.0} with title bytes the card may not have, {:.0} where title memory differed",
         ACTIVE.load(Ordering::Relaxed),
         mb(left),
         mb((ahead * PAGE) as f64),
@@ -1015,6 +1017,10 @@ pub(crate) fn tell() {
         mb((card * PAGE) as f64),
         fetches,
         u8::from(fetch::on()),
+        refused[0],
+        refused[1],
+        refused[2],
+        refused[3],
     );
 }
 

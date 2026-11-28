@@ -124,6 +124,17 @@ static DONE: Condvar = Condvar::new();
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 const NOT_FETCHED: usize = super::NOT_FETCHED;
+
+/// Since the last line: pages of flagged pieces of lazy copies fetched all
+/// the same, by why: the copy cannot leave any (not lazy now, no queue or
+/// buffer to fetch with later), the page is not all in the piece or the
+/// copy, it holds title bytes the card may not have, title memory differs
+/// from the CPU side there.
+pub(super) static REFUSED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+const NO_WAY: usize = 0;
+const EDGE: usize = 1;
+const GOES_UP: usize = 2;
+const DIFFERS: usize = 3;
 const FETCHES: usize = super::FETCHES;
 
 /// The fetching thread, its queue and list; whether there are.
@@ -186,7 +197,9 @@ pub(crate) unsafe fn claim(
     claimed: &mut Vec<(usize, usize)>,
 ) -> Vec<(usize, usize)> {
     let whole = vec![(title, title + len)];
+    let refused = |why: usize, pages: usize| REFUSED[why].fetch_add(pages as u64, Ordering::Relaxed);
     if len == 0 || !on() || !kit() || !side(slot, id, card, size) {
+        refused(NO_WAY, len.div_ceil(PAGE));
         return whole;
     }
     let first = title / PAGE;
@@ -202,12 +215,18 @@ pub(crate) unsafe fn claim(
         let r = slot_.read();
         let s = &*r.state;
         if s.owner != id || s.off.is_some() {
+            refused(NO_WAY, count);
             return whole;
         }
         for (k, kind) in kinds.iter_mut().enumerate() {
             let (a, b) = ((first + k) * PAGE, (first + k + 1) * PAGE);
             let Some(i) = s.index(first + k) else { continue };
-            if a < title || b > title + len || a < s.start || b > s.end || avoid.iter().any(|&(x, y)| x < b && a < y) {
+            if a < title || b > title + len || a < s.start || b > s.end {
+                refused(EDGE, 1);
+                continue;
+            }
+            if avoid.iter().any(|&(x, y)| x < b && a < y) {
+                refused(GOES_UP, 1);
                 continue;
             }
             if s.is_card(i) {
@@ -221,8 +240,10 @@ pub(crate) unsafe fn claim(
                 *kind = Kind::New;
             }
         }
+        let asked = kinds.iter().filter(|&&k| k == Kind::New).count();
         // SAFETY: the caller's: `held` at the piece's pages.
         unsafe { take_pages(slot_, s, first, kinds, |k| held.add((first + k) * PAGE - title)) };
+        refused(DIFFERS, asked - kinds.iter().filter(|&&k| k == Kind::New).count());
         for (k, &kind) in kinds.iter().enumerate() {
             if kind == Kind::New {
                 s.set_card(first + k - s.first);
