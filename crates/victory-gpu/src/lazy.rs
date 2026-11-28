@@ -118,6 +118,12 @@ pub(crate) fn on() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: run once by [`land_range`] between its look and its lock.
+    pub(crate) static GAP: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+}
+
 thread_local! {
     /// How many slot locks this thread holds: a fault then must not wait
     /// for one.
@@ -768,26 +774,33 @@ pub(crate) fn land_range(at: usize, len: usize) {
         if !slot.meets(at, end) || slot.ahead.load(Ordering::Acquire) == 0 {
             continue;
         }
-        let (any, card, owner) = {
+        let any = {
             let r = slot.read();
             let s = &*r.state;
-            let any = s.owner != 0 && s.indices(at, end).any(|i| s.is_ahead(i));
-            (any, any && s.indices(at, end).any(|i| s.is_card(i)), s.owner)
+            s.owner != 0 && s.indices(at, end).any(|i| s.is_ahead(i))
         };
         if !any {
             continue;
         }
-        if card {
-            // The card's alone: all of the copy comes down, and it is
-            // lazy no more.
-            fetch::now(slot_index(slot), owner);
-            continue;
+        #[cfg(test)]
+        if let Some(mut gap) = GAP.with_borrow_mut(|gap| gap.take()) {
+            gap();
         }
         let mut w = slot.write();
         if w.state.owner == 0 {
             continue;
         }
         let range = w.state.indices(at, end);
+        // Asked with the lock held alone: a claim may have made pages the
+        // card's alone since the look above (it takes the lock shared).
+        if range.clone().any(|i| w.state.is_card(i)) {
+            // The card's alone: all of the copy comes down, and it is lazy
+            // no more.
+            let owner = w.state.owner;
+            drop(w);
+            fetch::now(slot_index(slot), owner);
+            continue;
+        }
         let n = land_ahead(slot, &w.state, range, true);
         if n > 0 {
             demanded(&mut w.state, n);

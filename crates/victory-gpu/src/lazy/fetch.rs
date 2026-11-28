@@ -168,7 +168,16 @@ fn kit() -> bool {
             }
         };
         *KIT.lock().unwrap_or_else(|e| e.into_inner()) = Some(kit);
-        let started = std::thread::Builder::new().name("victory-lazy-fetch".into()).spawn(worker).is_ok();
+        let started = match std::thread::Builder::new().name("victory-lazy-fetch".into()).spawn(worker) {
+            Ok(thread) => {
+                use std::os::windows::io::AsRawHandle;
+                WORKER.store(thread.as_raw_handle() as usize, Ordering::Release);
+                // (Kept, and its handle open, for good.)
+                std::mem::forget(thread);
+                true
+            }
+            Err(_) => false,
+        };
         STARTED.store(started, Ordering::Release);
         started
     })
@@ -299,42 +308,49 @@ fn side(slot: usize, id: u64, card: &ID3D12Resource, size: usize) -> bool {
     true
 }
 
-/// Of offsets `ranges` of copy `id` (slot `slot`, title memory from
-/// `start`), what is not the card's alone: what may go up to the card.
-pub(crate) fn without_cards(slot: usize, id: u64, start: usize, ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+/// Whether offsets `ranges` of copy `id` (slot `slot`, title memory from
+/// `start`) meet a page the card alone holds. Those bytes of the CPU side are
+/// stale, and nothing should ever have marked them to go up; if something
+/// did, the caller has the copy's pages come down first ([`before_send`]),
+/// and then sends them as they are: the card's own bytes again.
+pub(crate) fn cards_in(slot: usize, id: u64, start: usize, ranges: &[(usize, usize)]) -> bool {
     let slot_ = &SLOTS_[slot];
     if slot_.card.load(Ordering::Acquire) == 0 {
-        return ranges;
+        return false;
     }
     let r = slot_.read();
     let s = &*r.state;
-    if s.owner != id {
-        return ranges;
-    }
-    let mut out = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        let mut at = from;
-        for i in s.indices(start + from, start + to) {
-            if !s.is_card(i) {
-                continue;
-            }
-            let page = (s.first + i) * PAGE - start;
-            if page > at {
-                out.push((at, page.min(to)));
-            }
-            at = at.max(page + PAGE);
-        }
-        if at < to {
-            out.push((at, to));
-        }
-    }
-    out
+    s.owner == id && ranges.iter().any(|&(from, to)| s.indices(start + from, start + to).any(|i| s.is_card(i)))
+}
+
+/// [`now`] for the copy whose bytes [`cards_in`] found marked to go up.
+pub(crate) fn before_send(slot: usize, id: u64) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::error!(copy = id, "lazy fetch: bytes the card alone holds were to go up; fetched first"));
+    now(slot, id);
+}
+
+/// The fetching thread's handle (0: none), to tell whether it still runs.
+static WORKER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the fetching thread still runs (it does not once the process is
+/// ending: `ExitProcess` ends every other thread first).
+fn worker_alive() -> bool {
+    let handle = WORKER.load(Ordering::Acquire);
+    // SAFETY: the thread's handle, kept open for good (its `JoinHandle` is
+    // forgotten).
+    handle != 0 && unsafe { WaitForSingleObject(HANDLE(handle as *mut _), 0) } != WAIT_OBJECT_0
 }
 
 /// What copy `id` (slot `slot`) has the card alone hold comes down, all of
 /// it lands, and the copy is lazy no more; returns when that is done (see
 /// the file for why on another thread, and why waiting is safe). Not on a
 /// thread holding a slot's lock: there it would wait for itself.
+///
+/// If the fetching thread is gone (the process is ending), what the card
+/// alone holds cannot come down: the pages land with the CPU side's older
+/// bytes, so that whatever touches them goes on and the process ends, and
+/// that is said ([`abandon`]).
 pub(super) fn now(slot: usize, id: u64) {
     if INSIDE.get() != 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -342,16 +358,55 @@ pub(super) fn now(slot: usize, id: u64) {
         return;
     }
     if !STARTED.load(Ordering::Acquire) {
+        abandon(slot, id);
         return;
     }
     let mut want = WANT.lock().unwrap_or_else(|e| e.into_inner());
     want[slot] = id;
     WANTED.notify_all();
     while want[slot] == id {
-        want = DONE.wait(want).unwrap_or_else(|e| e.into_inner());
+        let (again, waited) = DONE.wait_timeout(want, std::time::Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
+        want = again;
+        if waited.timed_out() && want[slot] == id && !worker_alive() {
+            want[slot] = 0;
+            drop(want);
+            abandon(slot, id);
+            return;
+        }
     }
 }
 
+/// [`now`] with no thread to fetch: see there.
+fn abandon(slot: usize, id: u64) {
+    let slot_ = &SLOTS_[slot];
+    let mut w: Write<'_> = slot_.write();
+    if w.state.owner != id {
+        return;
+    }
+    let mut lost = 0;
+    for i in 0..w.state.cards.len() * 64 {
+        if w.state.is_card(i) {
+            w.state.clear_card(i);
+            slot_.card.fetch_sub(1, Ordering::Release);
+            lost += 1;
+        }
+    }
+    let_go_locked(slot_, &mut w, (0, 0));
+    drop(w);
+    if lost > 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::error!(copy = id, lost, "lazy fetch: no thread to fetch with (the process ends?); landed with older bytes"));
+    }
+}
+
+/// The fetching thread. Nothing it does between taking a slot's lock and
+/// telling the asker it is done logs or allocates, and the only lock of
+/// ours it takes is the slot's (the asker may be inside our logging, or the
+/// allocator). It does enter the driver (its own list, queue and fence): an
+/// asker that faulted inside a driver call holding a driver lock could make
+/// it wait for that lock. Nothing of ours touches title memory from inside
+/// a driver call, and the driver does not read it on its own (heaps opened
+/// on title memory turn lazy landing off: `VICTORY_INPLACE`).
 fn worker() {
     loop {
         let (slot, id) = {
@@ -363,26 +418,44 @@ fn worker() {
                 want = WANTED.wait(want).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let _fetching = crate::timeline::span("lazy fetch: what the card alone holds");
-        fetch(slot, id);
-        let mut want = WANT.lock().unwrap_or_else(|e| e.into_inner());
-        if want[slot] == id {
-            want[slot] = 0;
+        let done = match std::panic::catch_unwind(|| fetch(slot, id)) {
+            Ok(done) => done,
+            Err(_) => crate::host::fail(format_args!("lazy fetch: the fetching thread panicked")),
+        };
+        {
+            let mut want = WANT.lock().unwrap_or_else(|e| e.into_inner());
+            if want[slot] == id {
+                want[slot] = 0;
+            }
+            DONE.notify_all();
         }
-        DONE.notify_all();
+        // Told only now, with the asker gone on.
+        if let Some((start, len, pages)) = done {
+            tracing::info!(
+                copy = id,
+                at = format_args!("{start:#x}"),
+                len = format_args!("{len:#x}"),
+                pages,
+                "lazy fetch: what the card alone held of a copy came down on demand; it lands as before from now on"
+            );
+        }
     }
 }
 
-/// [`now`], on the fetching thread.
-fn fetch(slot: usize, id: u64) {
+/// [`now`], on the fetching thread: the copy's title memory start and
+/// bytes and the pages that came down, if it was let go.
+fn fetch(slot: usize, id: u64) -> Option<(usize, usize, usize)> {
     let slot_ = &SLOTS_[slot];
     let mut w: Write<'_> = slot_.write();
     if w.state.owner != id {
-        return;
+        return None;
     }
     let (start, len) = (w.state.start, w.state.end - w.state.start);
-    let cards: Vec<usize> = (0..w.state.cards.len() * 64).filter(|&i| w.state.is_card(i)).collect();
-    if let (Some(&lo), Some(&hi), Some(side)) = (cards.first(), cards.last(), w.state.side.as_ref()) {
+    let bits = w.state.cards.len() * 64;
+    let lo = (0..bits).find(|&i| w.state.is_card(i));
+    let hi = (0..bits).rev().find(|&i| w.state.is_card(i));
+    let mut pages = 0;
+    if let (Some(lo), Some(hi), Some(side)) = (lo, hi, w.state.side.as_ref()) {
         let s = &*w.state;
         let (from, to) = ((s.first + lo) * PAGE - s.start, (s.first + hi + 1) * PAGE - s.start);
         let mut kit = KIT.lock().unwrap_or_else(|e| e.into_inner());
@@ -400,7 +473,8 @@ fn fetch(slot: usize, id: u64) {
                 kit.list.Reset(&kit.allocator, None)?;
                 kit.list.CopyBufferRegion(&side.readback, from as u64, &side.card, from as u64, (to - from) as u64);
                 kit.list.Close()?;
-                kit.queue.ExecuteCommandLists(&[Some(kit.list.cast::<ID3D12CommandList>()?)]);
+                let list: ID3D12CommandList = kit.list.cast()?;
+                kit.queue.ExecuteCommandLists(&[Some(list)]);
                 kit.queue.Signal(&kit.fence, value)?;
                 kit.fence.SetEventOnCompletion(value, kit.event)?;
                 Ok(WaitForSingleObject(kit.event, 60_000) == WAIT_OBJECT_0)
@@ -411,7 +485,10 @@ fn fetch(slot: usize, id: u64) {
             Ok(false) => crate::host::fail(format_args!("lazy fetch: the card did not bring what it alone holds in 60 s")),
             Err(e) => crate::host::fail(format_args!("lazy fetch: what the card alone holds could not be fetched ({e})")),
         }
-        for &i in &cards {
+        for i in lo..=hi {
+            if !s.is_card(i) {
+                continue;
+            }
             let off = (s.first + i) * PAGE - s.start;
             // SAFETY: the fetched buffer and the CPU side, both the copy's
             // length from offset 0; nothing else writes this page of the CPU
@@ -419,19 +496,37 @@ fn fetch(slot: usize, id: u64) {
             unsafe { std::ptr::copy_nonoverlapping((side.at + off) as *const u8, (s.data + off) as *mut u8, PAGE) };
             s.clear_card(i);
             slot_.card.fetch_sub(1, Ordering::Release);
+            pages += 1;
         }
         COUNTS[FETCHES].fetch_add(1, Ordering::Relaxed);
     }
     // All of it in the CPU side now: lands, and the copy as before.
-    let pages = cards.len();
     let_go_locked(slot_, &mut w, (0, 0));
     drop(w);
     COUNTS[super::TURNED_OFF].fetch_add(1, Ordering::Relaxed);
-    tracing::info!(
-        copy = id,
-        at = format_args!("{start:#x}"),
-        len = format_args!("{len:#x}"),
-        pages,
-        "lazy fetch: what the card alone held of a copy came down on demand; it lands as before from now on"
-    );
+    Some((start, len, pages))
+}
+
+/// Before the CPU side of title memory `[at, at + len)` is compared with
+/// what the card holds (`Shadow::card_merge`): pages there the card alone
+/// holds come down ([`now`]). Pages only ahead are left to fault in, as
+/// with lazy landing alone.
+pub(crate) fn before_compare(at: usize, len: usize) {
+    let end = at.saturating_add(len);
+    if len == 0 || INSIDE.get() != 0 {
+        return;
+    }
+    for (i, slot) in SLOTS_.iter().enumerate() {
+        if slot.card.load(Ordering::Acquire) == 0 || !slot.meets(at, end) {
+            continue;
+        }
+        let owner = {
+            let r = slot.read();
+            let s = &*r.state;
+            (s.owner != 0 && s.indices(at, end).any(|i| s.is_card(i))).then_some(s.owner)
+        };
+        if let Some(owner) = owner {
+            now(i, owner);
+        }
+    }
 }

@@ -694,8 +694,10 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = joined(std::mem::take(&mut *dirty));
                 // Never what the card alone holds (`crate::lazy::fetch`):
-                // the CPU side is stale there.
-                let ranges = shadow.without_cards(ranges);
+                // the CPU side is stale there. Nothing marks it to go up;
+                // if something did, it comes down first (and goes up as
+                // the card's own bytes): no byte to go up is dropped.
+                shadow.fetch_if_cards(&ranges);
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -4811,9 +4813,10 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
-        // What a lazy copy holds ahead lands first (`crate::lazy`), the
-        // card's alone fetched: the CPU side is compared below.
-        crate::lazy::land_range(start + at, gpu.len());
+        // What the card alone holds of a lazy copy comes down first
+        // (`crate::lazy::fetch`): the CPU side is compared below. (Pages
+        // only ahead fault in when read, as before.)
+        crate::lazy::fetch::before_compare(start + at, gpu.len());
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -4880,7 +4883,7 @@ impl Shadow {
             return 0;
         }
         // As in `card_merge`.
-        crate::lazy::land_range(start + at, gpu.len());
+        crate::lazy::fetch::before_compare(start + at, gpu.len());
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -5101,13 +5104,22 @@ impl Shadow {
         rest.into_iter().map(|(a, b)| (a - start, b - start)).collect()
     }
 
-    /// Of offsets `ranges`, what may go up to the card: not what the card
-    /// alone holds (`crate::lazy::fetch`).
-    fn without_cards(&self, ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
-        match self.lazy.load(Ordering::Acquire).checked_sub(2) {
-            Some(slot) => crate::lazy::fetch::without_cards(slot, self.id, self.start as usize, ranges),
-            None => ranges,
+    /// If offsets `ranges` (to go up to the card) meet what the card alone
+    /// holds (`crate::lazy::fetch`), that comes down first: the CPU side
+    /// takes the card's bytes there, and the copy is lazy no more.
+    pub(crate) fn fetch_if_cards(&self, ranges: &[(usize, usize)]) {
+        if let Some(slot) = self.lazy.load(Ordering::Acquire).checked_sub(2)
+            && crate::lazy::fetch::cards_in(slot, self.id, self.start as usize, ranges)
+        {
+            crate::lazy::fetch::before_send(slot, self.id);
         }
+    }
+
+    /// Whether any of offsets `ranges` is the card's alone
+    /// (`crate::lazy::fetch`).
+    #[cfg(test)]
+    fn cards_in(&self, ranges: &[(usize, usize)]) -> bool {
+        self.lazy.load(Ordering::Acquire).checked_sub(2).is_some_and(|slot| crate::lazy::fetch::cards_in(slot, self.id, self.start as usize, ranges))
     }
 
     /// [`Shadow::relay_merge`] of a piece `[at, at + n)` (within one 64 KiB
@@ -5738,9 +5750,10 @@ mod lazy_tests {
         notes.ahead(&claimed, std::sync::Arc::as_ptr(&shadow));
         notes.flush();
         assert_eq!(protection(title), mem::PAGE_NOACCESS);
-        // Nothing of it goes up: the CPU side is stale there.
-        assert_eq!(shadow.without_cards(vec![(0, LEN)]), vec![(3 * PIECE, 3 * PIECE + 2 * PAGE), (4 * PIECE, LEN)]);
-        assert_eq!(shadow.without_cards(vec![(PIECE - 8, PIECE + 8), (5 * PIECE, 5 * PIECE + 1)]), vec![(5 * PIECE, 5 * PIECE + 1)]);
+        // Nothing of it is to go up: the CPU side is stale there (what
+        // would go up sees it, and has it come down first).
+        assert!(shadow.cards_in(&[(PIECE - 8, PIECE + 8)]) && shadow.cards_in(&[(0, LEN)]));
+        assert!(!shadow.cards_in(&[(3 * PIECE, 3 * PIECE + 2 * PAGE), (4 * PIECE, LEN)]));
         assert_eq!(held(&shadow)[..3 * PIECE], (0..3 * PIECE).map(|i| (i as u8).wrapping_mul(11)).collect::<Vec<_>>()[..]);
         // The title reads: everything the card alone held comes down.
         // SAFETY: inside the allocation; the fault is the lazy copy's.
@@ -5759,6 +5772,100 @@ mod lazy_tests {
         assert_eq!(shadow.lazy.load(Ordering::Relaxed), 1);
         crate::lazy::freed(block, 0);
         // (Never counted with the copies: not dropped as one.)
+        std::mem::forget(shadow);
+    }
+
+    /// A copy in the card's memory with a card side of its own (mapped, for
+    /// the test to write as shaders would), title memory, CPU side and card
+    /// side all `byte(i)`, lazy; and the block and the card side's mapping.
+    fn card_copy(byte: impl Fn(usize) -> u8) -> Option<(std::sync::Arc<Shadow>, usize, usize)> {
+        let host = crate::host::host()?;
+        let (block, _) = lazy_copy_memory();
+        let title = block + PIECE;
+        let ((card, on_card), (staging, data)) = (host.shared_buffer(LEN as u64)?, host.shared_buffer(LEN as u64)?);
+        for i in 0..LEN {
+            // SAFETY: inside the allocation and the two mappings.
+            unsafe {
+                ((title + i) as *mut u8).write(byte(i));
+                data.add(i).write(byte(i));
+                on_card.add(i).write(byte(i));
+            }
+        }
+        let mut shadow = Shadow::new(card, data, 0, title as u64, LEN as u64);
+        shadow.card = Some(super::Card {
+            staging,
+            before: std::sync::Mutex::default(),
+            dirty: std::sync::Mutex::default(),
+            sent: std::sync::Mutex::default(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
+            size: LEN as u64,
+        });
+        let shadow = std::sync::Arc::new(shadow);
+        land(&shadow, held(&shadow), 0..0);
+        assert!(shadow.lazy.load(Ordering::Relaxed) >= 2);
+        Some((shadow, block, on_card as usize))
+    }
+
+    /// A page ahead made the card's alone by a claim just after a landing on
+    /// demand looked at it (`lazy::land_range`, between its look and its
+    /// lock): landed with the card's bytes, never the stale CPU side's.
+    #[test]
+    fn a_claim_beside_a_landing_on_demand_keeps_the_cards_bytes() {
+        assert!(crate::lazy::fetch::on());
+        let base = |i: usize| (i as u8).wrapping_mul(13);
+        let Some((shadow, block, on_card)) = card_copy(base) else {
+            return; // no host GPU
+        };
+        let title = shadow.start as usize;
+        // A lazy landing: the CPU side ahead of title memory.
+        let landed: Vec<u8> = (0..LEN).map(|i| base(i) ^ 0x11).collect();
+        land(&shadow, &landed, 0..1);
+        assert_eq!(ahead(&shadow), PIECE);
+        // Newer still on the card, which no fetch brought.
+        let card = |i: usize| base(i) ^ 0x22;
+        for i in 0..PIECE {
+            // SAFETY: inside the card side's mapping.
+            unsafe { ((on_card + i) as *mut u8).write(card(i)) };
+        }
+        let claiming = shadow.clone();
+        crate::lazy::GAP.with_borrow_mut(|gap| {
+            *gap = Some(Box::new(move || {
+                let mut claimed = Vec::new();
+                assert!(claiming.claim_card_only(0, PIECE, &mut claimed).is_empty());
+            }))
+        });
+        crate::lazy::land_range(title + 5 * PAGE, 8);
+        // SAFETY: inside the allocation, read-write now.
+        let all = unsafe { std::slice::from_raw_parts(title as *const u8, PIECE) };
+        assert_eq!(protection(title + 5 * PAGE), mem::PAGE_READWRITE);
+        for i in (0..PIECE).step_by(61) {
+            assert_eq!(all[i], card(i), "byte {i}");
+        }
+        crate::lazy::freed(block, 0);
+        std::mem::forget(shadow);
+    }
+
+    /// Bytes marked to go up over pages the card alone holds: those come
+    /// down first, and what goes up is the card's own.
+    #[test]
+    fn what_would_go_up_over_the_cards_pages_comes_down_first() {
+        let base = |i: usize| (i as u8).wrapping_mul(5);
+        let Some((shadow, block, on_card)) = card_copy(base) else {
+            return; // no host GPU
+        };
+        let card = |i: usize| base(i) ^ 0x33;
+        for i in 0..PIECE {
+            // SAFETY: inside the card side's mapping.
+            unsafe { ((on_card + i) as *mut u8).write(card(i)) };
+        }
+        let mut claimed = Vec::new();
+        assert!(shadow.claim_card_only(0, PIECE, &mut claimed).is_empty());
+        assert!(shadow.cards_in(&[(100, 200)]));
+        shadow.fetch_if_cards(&[(100, 200)]);
+        assert!(!shadow.cards_in(&[(0, LEN)]));
+        assert!((0..PIECE).step_by(31).all(|i| held(&shadow)[i] == card(i)), "the CPU side holds the card's bytes");
+        crate::lazy::freed(block, 0);
         std::mem::forget(shadow);
     }
 
