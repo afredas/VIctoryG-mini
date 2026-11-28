@@ -1482,16 +1482,10 @@ mod host {
     }
 
     /// Mouse-look sensitivity with `VICTORY_KBM_GTA=1`
-    /// (`VICTORY_MOUSE_SENS`, 1 when unset or not a positive number).
+    /// (`VICTORY_MOUSE_SENS`, 1 when unset or not a positive number; the F1
+    /// settings menu changes the shared value live, `victory_gpu::kbm_mouse_sens`).
     fn mouse_sens() -> f32 {
-        static SENS: LazyLock<f32> = LazyLock::new(|| {
-            std::env::var("VICTORY_MOUSE_SENS")
-                .ok()
-                .and_then(|s| s.trim().parse::<f32>().ok())
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .unwrap_or(1.0)
-        });
-        *SENS
+        victory_gpu::kbm_mouse_sens()
     }
 
     /// Mouse up looks down with `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
