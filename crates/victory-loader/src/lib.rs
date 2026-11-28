@@ -30,6 +30,7 @@ pub mod descriptor_sites;
 #[cfg(windows)]
 pub mod heap_sites;
 pub mod frame_rate;
+mod hash;
 pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
@@ -55,7 +56,7 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
-pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
